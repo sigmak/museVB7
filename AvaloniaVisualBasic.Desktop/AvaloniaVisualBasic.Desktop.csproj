@@ -18,7 +18,7 @@
 
   <ItemGroup>
     <PackageReference Include="Avalonia.Desktop" Version="$(AvaloniaVersion)" />
-    <PackageReference Include="System.Private.Uri" Version="4.3.2" />
+    <!-- System.Private.Uri는 net10에 내장(inbox)이라 명시적 참조가 NU1510 오류가 된다. -->
     <!--Condition below is needed to remove Avalonia.Diagnostics package from build output in Release configuration.-->
     <PackageReference Condition="'$(Configuration)' == 'Debug'" Include="Avalonia.Diagnostics" Version="$(AvaloniaVersion)" />
   </ItemGroup>

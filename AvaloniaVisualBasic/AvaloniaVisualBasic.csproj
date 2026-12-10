@@ -20,7 +20,7 @@
         <PackageReference Include="Classic.Avalonia.Theme.ColorPicker" Version="$(ClassicAvaloniaVersion)"/>
         <PackageReference Include="Classic.Avalonia.Theme.DataGrid" Version="$(ClassicAvaloniaVersion)"/>
         <PackageReference Condition="'$(Configuration)' == 'Debug'" Include="Avalonia.Diagnostics" Version="$(AvaloniaVersion)"/>
-        <PackageReference Include="CommunityToolkit.Mvvm" Version="8.3.2" />
+        <PackageReference Include="CommunityToolkit.Mvvm" Version="8.4.0" />
         <PackageReference Include="Pure.DI" Version="2.1.37">
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers</IncludeAssets>
@@ -29,13 +29,13 @@
         <PackageReference Include="Dock.Model" Version="$(DockVersion)"/>
         <PackageReference Include="Dock.Model.MVVM" Version="$(DockVersion)"/>
         <PackageReference Include="Dock.Model.Avalonia" Version="$(DockVersion)"/>
-        <PackageReference Include="Dock.Serializer" Version="$(DockVersion)"/>
+        <PackageReference Include="Dock.Serializer" Version="$(DockSerializerVersion)"/>
         <PackageReference Include="PropertyChanged.SourceGenerator" Version="1.0.8">
           <PrivateAssets>all</PrivateAssets>
           <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageReference>
         <PackageReference Include="R3" Version="1.2.9" />
-        <PackageReference Include="System.Text.Json" Version="8.0.5" />
+        <!-- System.Text.Json은 net10에 내장(inbox)이라 명시적 참조가 NU1510 오류가 된다. 네임스페이스는 그대로 쓸 수 있다. -->
     </ItemGroup>
 
     <ItemGroup>

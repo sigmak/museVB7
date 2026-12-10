@@ -29,7 +29,7 @@
             <PrivateAssets>all</PrivateAssets>
             <IncludeAssets>runtime; build; native; contentfiles; analyzers; buildtransitive</IncludeAssets>
         </PackageReference>
-        <PackageReference Include="System.Private.Uri" Version="4.3.2" />
+        <!-- System.Private.Uri는 net10에 내장(inbox)이라 명시적 참조가 NU1510 오류가 된다. -->
     </ItemGroup>
 
     <ItemGroup>
