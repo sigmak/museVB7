@@ -308,8 +308,21 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         if (literalContext.literal().FILENUMBER() is { } filenumber)
         {
             // VB7 M2: file numbers like #1 in Open/Print/Input/Close.
+            // VB7 M6 phase 1: `#f` is the FreeFile idiom — a variable
+            // holding a file number. A `#<digits>` token is a literal
+            // number; any other `#<name>` token is a variable reference
+            // (undefined name: "Variable not defined"; non-integer value:
+            // runtime error 13, Type mismatch, as in VB6).
             var text = filenumber.GetText();
-            return new Vb6Value(int.Parse(text.Substring(1)));
+            var numberText = text.Substring(1);
+            if (int.TryParse(numberText, out var literalNumber))
+                return new Vb6Value(literalNumber);
+            if (!interpreter.ExecutionContext.TryGetVariable(env, numberText, out var variable))
+                throw new VBVariableNotDefinedException(numberText);
+            if (TryUnpack(variable, out int variableNumber))
+                return new Vb6Value(variableNumber);
+            throw new VBRunTimeException(literalContext, VBStandardError.TypeMismatch,
+                $"File number variable '{numberText}' is not an integer");
         }
         else
         {

@@ -227,7 +227,10 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitAttributeStmt(VB6Parser.AttributeStmtContext context)
     {
-        throw new NotImplementedException("Attribute not implemented");
+        // VB7 M6 phase 1: `Attribute VB_Name = "..."` header lines carry
+        // no runtime meaning for the interpreter; accept and ignore them
+        // (see also PrePass, which ignores them at compile time).
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitBeepStmt(VB6Parser.BeepStmtContext context)
@@ -992,7 +995,26 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitRaiseEventStmt(VB6Parser.RaiseEventStmtContext context)
     {
-        throw new NotImplementedException("RaiseEvent not implemented");
+        // VB7 M6 phase 1: `RaiseEvent Name[(args)]` dispatches to every
+        // `<WithEventsVar>_<Name>` Sub in the same module, in WithEvents
+        // declaration order, with the event's declared parameters bound
+        // (ByRef by default, as for procedure calls). Raising an event
+        // with no handlers is a no-op, as in VB6. Limits: the event must
+        // be declared in the same module; handlers in another module and
+        // raising an event on a real object instance are not supported
+        // (no class model yet). Raising an undeclared event is a compile
+        // error, as in VB6.
+        var eventName = context.ambiguousIdentifier().GetText();
+        if (!interpreter.PrePass.Events.TryGetValue(eventName, out var evt))
+            throw new VBCompileErrorException($"Event '{eventName}' is not defined");
+        var callArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+        foreach (var (varName, _) in interpreter.PrePass.WithEventsVariables)
+        {
+            var handlerName = varName + "_" + evt.Name;
+            if (interpreter.TryGetProcedure(handlerName, out var handler))
+                await interpreter.InvokeProcedure(handler, callArgs, expressionExecutor);
+        }
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitRandomizeStmt(VB6Parser.RandomizeStmtContext context)
@@ -1279,10 +1301,27 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitVariableStmt(VB6Parser.VariableStmtContext context)
     {
+        // VB7 M6 phase 1: `Dim WithEvents x As <type>` — PrePass already
+        // registered the variable and allocated its placeholder; at run
+        // time there is nothing to do unless it is somehow not defined
+        // yet (e.g. inside a procedure body), in which case allocate the
+        // same placeholder. The source type is not resolved (no class
+        // model yet).
         if (context.WITHEVENTS() != null)
-            throw new NotImplementedException("WITHEVENTS not implemented");
+        {
+            foreach (var subStmt in context.variableListStmt().variableSubStmt())
+            {
+                var name = subStmt.ambiguousIdentifier().GetText();
+                if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, name, out _))
+                    interpreter.ExecutionContext.AllocVariable(currentEnv, name,
+                        new Vb6Value(Vb6Value.ValueType.EmptyVariant));
+            }
+            return default;
+        }
 
-        if (context.DIM() != null)
+        // VB7 M6 phase 1: module-level `Public` / `Private` variables
+        // behave like `Dim` (see PrePass). `Static` is still unsupported.
+        if (context.DIM() != null || context.visibility() != null)
         {
             foreach (var subStmt in context.variableListStmt().variableSubStmt())
             {

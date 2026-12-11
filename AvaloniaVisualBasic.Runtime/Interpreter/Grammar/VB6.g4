@@ -642,14 +642,16 @@ explicitCallStmt
    | eCS_MemberProcedureCall
    ;
 
-// parantheses are required in case of args -> empty parantheses are removed
+// VB7 M6 phase 1: empty parantheses are allowed (`Call Foo()` — a plain
+// Sub call with no arguments). Previously `argsCall` required at least one
+// argument, so `Call Foo()` failed to parse ("expecting '.'").
 eCS_ProcedureCall
-   : CALL WS ambiguousIdentifier typeHint? (WS? LPAREN WS? argsCall WS? RPAREN)?
+   : CALL WS ambiguousIdentifier typeHint? (WS? LPAREN WS? (argsCall WS?)? RPAREN)?
    ;
 
-// parantheses are required in case of args -> empty parantheses are removed
+// VB7 M6 phase 1: empty parantheses allowed here too (`Call obj.Method()`).
 eCS_MemberProcedureCall
-   : CALL WS implicitCallStmt_InStmt? DOT WS? ambiguousIdentifier typeHint? (WS? LPAREN WS? argsCall WS? RPAREN)?
+   : CALL WS implicitCallStmt_InStmt? DOT WS? ambiguousIdentifier typeHint? (WS? LPAREN WS? (argsCall WS?)? RPAREN)?
    ;
 
 implicitCallStmt_InBlock

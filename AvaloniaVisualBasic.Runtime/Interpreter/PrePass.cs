@@ -19,6 +19,16 @@ public class PrePass : VB6BaseVisitor<object?>
     public Dictionary<string, VBProcedure> PropertyGets { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, VBProcedure> PropertyLets { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, VBProcedure> PropertySets { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    // VB7 M6 phase 1: `Event` declarations, by name (case-insensitive).
+    // An event has parameters but no body; see VisitEventStmt.
+    public Dictionary<string, VBProcedure> Events { get; } = new(StringComparer.OrdinalIgnoreCase);
+    // VB7 M6 phase 1: `Dim WithEvents <var> As <type>` variables, in
+    // declaration order. The source type name is recorded but not
+    // resolved — there is no class model yet, so the variable is only a
+    // handle whose name routes RaiseEvent to `<var>_<EventName>` handlers.
+    // (name, source type name or null when there is no As clause).
+    public List<(string VarName, string? SourceType)> WithEventsVariables { get; } = new();
     public List<VB6Parser.BlockContext> topLevelBlocks = new();
     public bool RequireVariableDefinitions { get; private set; }
     public int ArrayBase { get; private set; } = 0;
@@ -145,10 +155,46 @@ public class PrePass : VB6BaseVisitor<object?>
 
     public override object? VisitVariableStmt(VB6Parser.VariableStmtContext context)
     {
+        // VB7 M6 phase 1: `Dim WithEvents x As <type>` (or `Public /
+        // Private WithEvents x As <type>`) declares an event source. The
+        // source type is recorded by name only — there is no class model
+        // yet — and the variable gets a placeholder value so it exists in
+        // the module environment. RaiseEvent dispatches to
+        // `<var>_<EventName>` Subs (see StatementExecutor). A WithEvents
+        // variable may not be an array.
         if (context.WITHEVENTS() != null)
-            throw new NotImplementedException("WITHEVENTS not implemented");
+        {
+            foreach (var subStmt in context.variableListStmt().variableSubStmt())
+            {
+                if (subStmt.typeHint() != null)
+                    throw new NotImplementedException("WithEvents type hints not implemented");
+                if (subStmt.LPAREN() != null)
+                    throw new NotImplementedException("WithEvents array variables are not supported");
+                var name = subStmt.ambiguousIdentifier().GetText();
+                string? sourceType = null;
+                if (subStmt.asTypeClause() != null)
+                {
+                    var clause = subStmt.asTypeClause();
+                    if (clause.NEW() != null)
+                        throw new NotImplementedException("WithEvents New as type not implemented");
+                    sourceType = clause.type().GetText();
+                }
+                if (!WithEventsVariables.Exists(v => string.Equals(v.VarName, name, StringComparison.OrdinalIgnoreCase)))
+                    WithEventsVariables.Add((name, sourceType));
+                if (!rootEnv.TryGetVariableLocation(name, out _))
+                {
+                    var location = state.Alloc(new Vb6Value(Vb6Value.ValueType.EmptyVariant));
+                    rootEnv.DefineVariable(name, location);
+                }
+            }
+            return default;
+        }
 
-        if (context.DIM() != null)
+        // VB7 M6 phase 1: module-level `Public x As ...` / `Private x As
+        // ...` behave like `Dim` (visibility is ignored; the variable is
+        // module-scoped either way). `Static` is still not supported at
+        // module level.
+        if (context.DIM() != null || context.visibility() != null)
         {
             foreach (var subStmt in context.variableListStmt().variableSubStmt())
             {
@@ -393,8 +439,34 @@ public class PrePass : VB6BaseVisitor<object?>
         }
     }
 
+    // VB7 M6 phase 1: `Event Name(arg As Type, ...)` registers the event
+    // with its parameter list so RaiseEvent can check the argument count
+    // and bind handler arguments. Visibility (Public/Private) is
+    // ignored. The event has no body and cannot be invoked as a
+    // procedure. Limits: events are module-scoped — a handler must be a
+    // `<WithEventsVar>_<EventName>` Sub in the same module, and the
+    // WithEvents variable's source type is not checked (no class model
+    // yet, so an event cannot be raised on a real object instance).
     public override object? VisitEventStmt(VB6Parser.EventStmtContext context)
-        => throw new NotImplementedException("Event not supported");
+    {
+        var procedure = new VBProcedure
+        {
+            Name = context.ambiguousIdentifier().GetText(),
+            Kind = VBProcedureKind.Event,
+            Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
+            Body = null,
+            CapturedEnv = rootEnv.Clone(),
+        };
+        Events[procedure.Name] = procedure;
+        return default;
+    }
+
+    // VB7 M6 phase 1: `Attribute VB_Name = "..."` header lines (real VB6
+    // .frm/.bas files) carry no runtime meaning for the interpreter, so
+    // they are accepted and ignored — here and in StatementExecutor, so
+    // they are harmless wherever they appear.
+    public override object? VisitAttributeStmt(VB6Parser.AttributeStmtContext context)
+        => default;
 
     public override object? VisitMacroIfThenElseStmt(VB6Parser.MacroIfThenElseStmtContext context)
         => throw new NotImplementedException("macro if then else not supported");

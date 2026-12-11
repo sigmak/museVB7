@@ -12,6 +12,11 @@ public enum VBProcedureKind
     PropertyGet,
     PropertyLet,
     PropertySet,
+    // VB7 M6 phase 1: an `Event` declaration. It has parameters but no
+    // body; it is raised with RaiseEvent and handled by
+    // `<WithEventsVar>_<EventName>` Subs. It lives in PrePass.Events,
+    // not in Procedures, so it can never be invoked as a procedure.
+    Event,
 }
 
 public sealed class VBParameter
