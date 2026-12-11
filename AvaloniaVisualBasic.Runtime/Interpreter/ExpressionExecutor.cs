@@ -22,6 +22,16 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     // Null when no With block is active.
     public List<Vb6Value>? WithStack { get; set; }
 
+    // VB7 M6 phase 2: the class instance the currently executing
+    // procedure runs on (null for module-level procedures), and its
+    // definition. Set by StatementExecutor (from
+    // BasicInterpreter.InvokeProcedure); used for `Me`, for member
+    // access visibility (a class's own methods may reach its private
+    // members), and to keep the instance when calling another method of
+    // the same class.
+    public VBClassInstance? CurrentInstance { get; set; }
+    public VBClassDefinition? CurrentClass { get; set; }
+
     protected override Task<object?> DefaultResult { get; } = Task.FromResult<object?>(null);
 
     // The VB6 `Err` object is not a declared variable: it is backed by the
@@ -31,6 +41,33 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         if (string.Equals(identifier, "Err", StringComparison.OrdinalIgnoreCase))
         {
             value = new Vb6Value(new VBErrObject(interpreter.ErrorState));
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    // VB7 M4 phase 1: the .NET bridge object. Like `Err`, `DotNet` is not
+    // a declared variable: it is backed by the DotNetBridgeProxy singleton.
+    private bool TryGetDotNetValue(string identifier, out Vb6Value value)
+    {
+        if (string.Equals(identifier, "DotNet", StringComparison.OrdinalIgnoreCase))
+        {
+            value = new Vb6Value(DotNetBridgeProxy.Instance);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
+    // VB7 M6 phase 2: `Me` inside a class method is the current instance.
+    private bool TryGetMeValue(string identifier, out Vb6Value value)
+    {
+        if (string.Equals(identifier, "Me", StringComparison.OrdinalIgnoreCase))
+        {
+            if (CurrentInstance == null)
+                throw new VBCompileErrorException("Me is only valid inside a class module");
+            value = new Vb6Value(CurrentInstance);
             return true;
         }
         value = default;
@@ -237,7 +274,11 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     {
         if (literalContext.literal().STRINGLITERAL() is { } stringliteral)
         {
-            var str = stringliteral.GetText().Substring(1, stringliteral.GetText().Length - 2);
+            var raw = stringliteral.GetText();
+            // VB7 M4 phase 1: a doubled quote inside a string literal is
+            // one literal quote (`"a""b"` is a"b). The lexer already
+            // accepts `""` escapes; the value must unescape them.
+            var str = raw.Substring(1, raw.Length - 2).Replace("\"\"", "\"");
             Vb6Value val = new Vb6Value(str);
             return val;
         }
@@ -291,8 +332,21 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         if (literalContext.literal().FILENUMBER() is { } filenumber)
         {
             // VB7 M2: file numbers like #1 in Open/Print/Input/Close.
+            // VB7 M6 phase 1: `#f` is the FreeFile idiom — a variable
+            // holding a file number. A `#<digits>` token is a literal
+            // number; any other `#<name>` token is a variable reference
+            // (undefined name: "Variable not defined"; non-integer value:
+            // runtime error 13, Type mismatch, as in VB6).
             var text = filenumber.GetText();
-            return new Vb6Value(int.Parse(text.Substring(1)));
+            var numberText = text.Substring(1);
+            if (int.TryParse(numberText, out var literalNumber))
+                return new Vb6Value(literalNumber);
+            if (!interpreter.ExecutionContext.TryGetVariable(env, numberText, out var variable))
+                throw new VBVariableNotDefinedException(numberText);
+            if (TryUnpack(variable, out int variableNumber))
+                return new Vb6Value(variableNumber);
+            throw new VBRunTimeException(literalContext, VBStandardError.TypeMismatch,
+                $"File number variable '{numberText}' is not an integer");
         }
         else
         {
@@ -305,6 +359,10 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         var identifier = await ExtractIdentifier(context.iCS_S_VariableOrProcedureCall()) ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
         if (TryGetErrValue(identifier, out var errValue))
             return errValue;
+        if (TryGetDotNetValue(identifier, out var dotNetValue))
+            return dotNetValue;
+        if (TryGetMeValue(identifier, out var meValue))
+            return meValue;
         if (!interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable))
             throw new VBVariableNotDefinedException(identifier);
         return variable;
@@ -315,6 +373,10 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         var identifier = await ExtractIdentifier(context);
         if (TryGetErrValue(identifier, out var errValue))
             return errValue;
+        if (TryGetDotNetValue(identifier, out var dotNetValue))
+            return dotNetValue;
+        if (TryGetMeValue(identifier, out var meValue))
+            return meValue;
         if (interpreter.ExecutionContext.TryGetVariable(env, identifier, out var var))
             return var;
         throw new VBVariableNotDefinedException(identifier);
@@ -333,6 +395,12 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             if (TryGetErrValue(identifier, out var errValue))
                 return errValue;
 
+            if (TryGetDotNetValue(identifier, out var dotNetValue))
+                return dotNetValue;
+
+            if (TryGetMeValue(identifier, out var meValue))
+                return meValue;
+
             if (!interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable))
             {
                 if (interpreter.BuiltIns.TryGetBuiltInConstant(identifier, out var builtInConst))
@@ -347,9 +415,9 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 // `Debug.Print Count`). A Sub name is not a value.
                 if (interpreter.TryGetProcedure(identifier, out var proc) &&
                     proc.Kind == VBProcedureKind.Function)
-                    return await interpreter.InvokeProcedure(proc, [], this);
+                    return await interpreter.InvokeProcedure(proc, [], this, CurrentInstance);
                 if (interpreter.PrePass.PropertyGets.TryGetValue(identifier, out var propGet))
-                    return await interpreter.InvokeProcedure(propGet, [], this);
+                    return await interpreter.InvokeProcedure(propGet, [], this, CurrentInstance);
                 throw new VBVariableNotDefinedException(identifier);
             }
 
@@ -413,11 +481,47 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
             }
 
+            // VB7 M6 phase 2: member access on a class instance. Detailed
+            // (ByRef-capable) arguments are evaluated here, so the shared
+            // memberArgs computation below (values only) never runs for
+            // class instances and arguments are evaluated exactly once.
+            if (variable.Value is VBClassInstance classInstance)
+            {
+                var detailedArgs = memberProcCall != null
+                    ? memberProcCall.argsCall().Length == 1
+                        ? await EvaluateCallArgsDetailed(memberProcCall.argsCall(0))
+                        : new List<CallArg>()
+                    : null;
+                return await ReadClassMember(classInstance, memberIdentifier, detailedArgs, icsContext);
+            }
+            // VB7 M6 phase 2: any member access on a Nothing object
+            // variable is run-time error 91, as in VB6.
+            if (variable.Type == Vb6Value.ValueType.ClassInstance)
+                throw new VBRunTimeException(icsContext, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                    $"Member '{memberIdentifier}' accessed on a Nothing object variable");
+
             if (memberProcCall != null)
             {
                 memberArgs = memberProcCall.argsCall().Length == 1
                     ? await EvaluateCallArgs(memberProcCall.argsCall(0))
                     : new List<Vb6Value>();
+            }
+
+            // VB7 M4 phase 1: calls on the `DotNet` bridge object
+            // (`DotNet.Call(...)`, `DotNet.New(...)`, `DotNet.Invoke(...)`,
+            // `DotNet.JsonSerialize(...)`, `DotNet.HttpGet(...)`).
+            if (variable.Value is DotNetBridgeProxy bridgeProxy)
+                return bridgeProxy.CallWithResult(memberIdentifier, memberArgs ?? new List<Vb6Value>());
+
+            // VB7 M4 phase 1: member read on a .NET object created by the
+            // bridge (`list.Count`, `list.ToString()`, `list.Add("x")` as
+            // an expression). No parentheses = property get (falling back
+            // to a parameterless method); with arguments = method call.
+            if (variable.Value is DotNetObjectProxy objectProxy)
+            {
+                if (memberArgs == null)
+                    return DotNetBridge.GetMember(objectProxy.Target, memberIdentifier);
+                return objectProxy.InvokeWithResult(memberIdentifier, memberArgs);
             }
 
             // VB7 M2: Err.Number / Err.Description / Err.Source.
@@ -531,10 +635,10 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             {
                 if (proc.Kind == VBProcedureKind.Sub)
                     throw new VBCompileErrorException($"Sub '{name}' cannot be used as a value (a Function was expected)");
-                return await interpreter.InvokeProcedure(proc, detailedArgs, this);
+                return await interpreter.InvokeProcedure(proc, detailedArgs, this, CurrentInstance);
             }
             if (interpreter.PrePass.PropertyGets.TryGetValue(name, out var propGet))
-                return await interpreter.InvokeProcedure(propGet, detailedArgs, this);
+                return await interpreter.InvokeProcedure(propGet, detailedArgs, this, CurrentInstance);
 
             throw new VBSubOrFunctionNotDefinedException(name);
         }
@@ -826,7 +930,84 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         return await Visit(context.valueStmt(0));
     }
 
-    public override Task<object?> VisitVsNew(VB6Parser.VsNewContext context) => throw new NotImplementedException("NEW is not implemented");
+    // VB7 M6 phase 2: read a member of a class instance (`obj.Field`,
+    // `obj.Prop`, `obj.Method()` / `obj.Method` as a value). `args` is
+    // null for a member read without parentheses; with arguments it is a
+    // method call (or an indexed Property Get). A Sub used as a value is
+    // a VB6 compile error; a missing or private member is error 438.
+    private async Task<Vb6Value> ReadClassMember(VBClassInstance instance, string memberName,
+        List<CallArg>? args, VB6Parser.VsICSContext context)
+    {
+        var allowPrivate = CurrentClass != null && CurrentClass == instance.Definition;
+        var resolvedName = instance.Definition.ResolveMemberName(memberName, interpreter.ExecutionContext.ClassRegistry);
+        var owner = instance.Definition.Owner;
+        if (args == null)
+        {
+            // A public field.
+            var field = instance.Definition.FindField(memberName);
+            if (field != null && VBClassDefinition.IsReachable(field.IsPublic, allowPrivate))
+                return instance.GetField(memberName);
+            // A Property Get with no arguments.
+            if (instance.Definition.TryGetPropertyGet(resolvedName, out var propGet)
+                && VBClassDefinition.IsReachable(propGet.IsPublic, allowPrivate))
+            {
+                return await owner.InvokeProcedure(propGet, [], this, instance)
+                    ?? new Vb6Value(Vb6Value.ValueType.EmptyVariant);
+            }
+            // A zero-argument Function called without parentheses.
+            if (instance.Definition.PrePass.Procedures.TryGetValue(resolvedName, out var func)
+                && func.Kind == VBProcedureKind.Function
+                && VBClassDefinition.IsReachable(func.IsPublic, allowPrivate))
+            {
+                return await owner.InvokeProcedure(func, [], this, instance)
+                    ?? new Vb6Value(Vb6Value.ValueType.EmptyVariant);
+            }
+            throw new VBMethodOrDataMemberNotFoundException(memberName, Vb6Value.ValueType.ClassInstance);
+        }
+        // A method call (Sub or Function), or an indexed Property Get.
+        if (instance.Definition.PrePass.Procedures.TryGetValue(resolvedName, out var proc)
+            && proc.Kind is VBProcedureKind.Sub or VBProcedureKind.Function
+            && VBClassDefinition.IsReachable(proc.IsPublic, allowPrivate))
+        {
+            if (proc.Kind == VBProcedureKind.Sub)
+                throw new VBCompileErrorException($"Sub '{memberName}' cannot be used as a value (a Function was expected)");
+            return await owner.InvokeProcedure(proc, args, this, instance)
+                ?? new Vb6Value(Vb6Value.ValueType.EmptyVariant);
+        }
+        if (instance.Definition.TryGetPropertyGet(resolvedName, out var indexedPropGet)
+            && VBClassDefinition.IsReachable(indexedPropGet.IsPublic, allowPrivate))
+        {
+            return await owner.InvokeProcedure(indexedPropGet, args, this, instance)
+                ?? new Vb6Value(Vb6Value.ValueType.EmptyVariant);
+        }
+        throw new VBMethodOrDataMemberNotFoundException(memberName, Vb6Value.ValueType.ClassInstance);
+    }
+
+    public override async Task<object?> VisitVsNew(VB6Parser.VsNewContext context)
+    {
+        // VB7 M6 phase 2: `New <ClassName>` creates a class instance (and
+        // runs Class_Initialize). VB6 has no constructor arguments, so
+        // `New Foo(...)` with arguments is a compile error.
+        if (context.valueStmt() is VB6Parser.VsICSContext ics)
+        {
+            var inStmt = ics.implicitCallStmt_InStmt();
+            if (inStmt.iCS_S_VariableOrProcedureCall() is { } varCall
+                && varCall.dictionaryCallStmt() == null && varCall.typeHint() == null)
+            {
+                var className = varCall.ambiguousIdentifier().GetText();
+                return new Vb6Value(await interpreter.NewClassInstance(className));
+            }
+            // `New MyClass()` with empty parentheses: same as `New MyClass`.
+            if (inStmt.iCS_S_ProcedureOrArrayCall() is { } procCall
+                && procCall.ambiguousIdentifier() != null
+                && procCall.argsCall().Length == 0)
+            {
+                var className = procCall.ambiguousIdentifier().GetText();
+                return new Vb6Value(await interpreter.NewClassInstance(className));
+            }
+        }
+        throw new VBCompileErrorException("New requires a class name (constructor arguments are not supported)");
+    }
 
     public override Task<object?> VisitVsTypeOf(VB6Parser.VsTypeOfContext context) => throw new NotImplementedException("TypeOf is not implemented");
 
@@ -957,7 +1138,25 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         return false;
     }
 
-    public override Task<object?> VisitVsIs(VB6Parser.VsIsContext context) => throw new NotImplementedException("Is is not implemented");
+    public override async Task<object?> VisitVsIs(VB6Parser.VsIsContext context)
+    {
+        // VB7 M6 phase 2: `x Is y` / `x Is Nothing` compares object
+        // references (class instances, .NET objects, controls). Two
+        // variables holding the same instance are Is-equal; a Nothing
+        // variable Is Nothing. `Is` on non-object values is a type
+        // mismatch, as in VB6.
+        var left = await EvaluateValue(context.valueStmt(0));
+        var right = await EvaluateValue(context.valueStmt(1));
+        if (!IsObjectValue(left) || !IsObjectValue(right))
+            throw new VBRunTimeException(context, VBStandardError.TypeMismatch, "Is requires object references");
+        return new Vb6Value(ReferenceEquals(left.Value, right.Value));
+    }
+
+    private static bool IsObjectValue(Vb6Value value) =>
+        value.Type == Vb6Value.ValueType.ClassInstance
+        || value.Type == Vb6Value.ValueType.Nothing
+        || value.Type == Vb6Value.ValueType.CSharpProxyObject
+        || value.Type == Vb6Value.ValueType.Control;
 
     public override async Task<object?> VisitVsMid(VB6Parser.VsMidContext context)
     {

@@ -62,7 +62,8 @@ public sealed class VBUserType : ICSharpProxy
     }
 
     // VB6 coerces an assigned value to the field's declared type.
-    private static Vb6Value Coerce(Vb6Value value, Vb6Value.ValueType fieldType)
+    // VB7 M6 phase 2: also used for class-instance fields (VBClassInstance).
+    internal static Vb6Value Coerce(Vb6Value value, Vb6Value.ValueType fieldType)
     {
         if (value.Type == fieldType || value.IsNull)
             return value;

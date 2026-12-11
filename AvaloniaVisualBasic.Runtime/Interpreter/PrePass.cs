@@ -8,6 +8,9 @@ public class PrePass : VB6BaseVisitor<object?>
 {
     private readonly ExecutionEnvironment rootEnv;
     private readonly ExecutionState state;
+    // VB7 M6 phase 2: class definitions shared by the interpreters of one
+    // run (see ModuleExecutionContext.ClassRegistry).
+    private readonly VBClassRegistry classRegistry;
     public Dictionary<string, (VB6Parser.SubStmtContext, ExecutionEnvironment)> subs = new();
     // VB7 M2 phase 3b: user-defined Sub/Function procedures with their
     // parameter lists, by name (case-insensitive, as in VB6). Property
@@ -19,6 +22,43 @@ public class PrePass : VB6BaseVisitor<object?>
     public Dictionary<string, VBProcedure> PropertyGets { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, VBProcedure> PropertyLets { get; } = new(StringComparer.OrdinalIgnoreCase);
     public Dictionary<string, VBProcedure> PropertySets { get; } = new(StringComparer.OrdinalIgnoreCase);
+
+    // VB7 M6 phase 1: `Event` declarations, by name (case-insensitive).
+    // An event has parameters but no body; see VisitEventStmt.
+    public Dictionary<string, VBProcedure> Events { get; } = new(StringComparer.OrdinalIgnoreCase);
+    // VB7 M6 phase 1: `Dim WithEvents <var> As <type>` variables, in
+    // declaration order. The source type name is recorded but not
+    // resolved — there is no class model yet, so the variable is only a
+    // handle whose name routes RaiseEvent to `<var>_<EventName>` handlers.
+    // (name, source type name or null when there is no As clause).
+    public List<(string VarName, string? SourceType)> WithEventsVariables { get; } = new();
+
+    // VB7 M6 phase 2: class-module detection and contents. A module is a
+    // class module when its header is `VERSION 1.0 CLASS`; its name comes
+    // from `Attribute VB_Name`. Its module-level variables are recorded
+    // as instance fields (not allocated in the root environment), its
+    // `Implements` statements are recorded, and a module-level
+    // `Dim x As New <Class>` is recorded for instantiation when the
+    // module executes (BasicInterpreter.Execute, which can await
+    // Class_Initialize — PrePass cannot).
+    public bool IsClassModule { get; private set; }
+    public string? ClassName { get; private set; }
+    public List<VBClassFieldDef> ClassFields { get; } = new();
+    public List<string> ImplementedInterfaces { get; } = new();
+    public List<(string VarName, string ClassName)> AutoNewVariables { get; } = new();
+
+    public bool TryGetClassDefinition(string name, out VBClassDefinition definition) =>
+        classRegistry.TryGet(name, out definition);
+
+    // VB7 M6 phase 2: is this name a class type? Besides the registry,
+    // a class module may refer to its own type (`Private m_Child As
+    // Node` inside Node itself) — the class registers only after its own
+    // PrePass, so its own name counts here too. Used for type resolution
+    // only; the definition itself is looked up in the registry at
+    // instantiation time, when it exists.
+    public bool IsClassTypeName(string name) =>
+        classRegistry.TryGet(name, out _) ||
+        (IsClassModule && ClassName != null && string.Equals(name, ClassName, StringComparison.OrdinalIgnoreCase));
     public List<VB6Parser.BlockContext> topLevelBlocks = new();
     public bool RequireVariableDefinitions { get; private set; }
     public int ArrayBase { get; private set; } = 0;
@@ -77,10 +117,20 @@ public class PrePass : VB6BaseVisitor<object?>
         return false;
     }
 
-    public PrePass(ExecutionEnvironment rootEnv, ExecutionState state)
+    public PrePass(ExecutionEnvironment rootEnv, ExecutionState state, VBClassRegistry classRegistry)
     {
         this.rootEnv = rootEnv;
         this.state = state;
+        this.classRegistry = classRegistry;
+    }
+
+    // VB7 M6 phase 2: `VERSION 1.0 CLASS` marks a class module (a .cls
+    // file). Standard modules and forms have no CLASS keyword here.
+    public override object? VisitModuleHeader(VB6Parser.ModuleHeaderContext context)
+    {
+        if (context.CLASS() != null)
+            IsClassModule = true;
+        return default;
     }
 
     public override object? VisitModuleBlock(VB6Parser.ModuleBlockContext context)
@@ -143,77 +193,199 @@ public class PrePass : VB6BaseVisitor<object?>
         return default;
     }
 
+    // Parse the literal bounds of a Dim (`Dim a(5)`, `Dim a(1 To 5)`) or
+    // a field declaration. Returns (isArray, dimensions); dimensions is
+    // null for a dynamic array (`Dim a()`).
+    private (bool IsArray, List<(int, int)>? Dimensions) ParseLiteralDimensions(VB6Parser.VariableSubStmtContext subStmt)
+    {
+        bool isArray = false;
+        List<(int, int)>? dimensions = null;
+        if (subStmt.LPAREN() != null && subStmt.RPAREN() != null) // array
+        {
+            isArray = true;
+            if (subStmt.subscripts() != null)
+            {
+                dimensions = new List<(int, int)>();
+                int arrayLowerBound;
+                int arrayUpperBound;
+                foreach (var dimension in subStmt.subscripts().subscript())
+                {
+                    var size = dimension.valueStmt();
+                    if (size.Length == 2)
+                    {
+                        arrayLowerBound = int.Parse(size[0].GetText());
+                        arrayUpperBound = int.Parse(size[1].GetText());
+                    }
+                    else if (size.Length == 1)
+                    {
+                        arrayLowerBound = ArrayBase;
+                        arrayUpperBound = int.Parse(size[0].GetText());
+                    }
+                    else
+                        throw new VBCompileErrorException("Either specify upper bound or lower and upper bound");
+                    dimensions.Add((arrayLowerBound, arrayUpperBound));
+                }
+            }
+        }
+        return (isArray, dimensions);
+    }
+
+    // Resolve the As clause of one variable declaration into its final
+    // value type. Handles Enum / UDT (via TryResolveDeclaredType), class
+    // types (registered in the class registry — `type` is then
+    // ClassInstance and `classTypeName` holds the name), and base types.
+    // `isNew` is true for `As New <Class>`. Returns false when there is
+    // no As clause (Variant, or a Variant array when isArray).
+    private bool ResolveDeclaredType(VB6Parser.VariableSubStmtContext subStmt, bool isArray,
+        out Vb6Value.ValueType type, out VBUserTypeDefinition? userType,
+        out string? classTypeName, out bool isNew)
+    {
+        type = Vb6Value.ValueType.EmptyVariant;
+        userType = null;
+        classTypeName = null;
+        isNew = false;
+        var clause = subStmt.asTypeClause();
+        if (clause == null)
+        {
+            if (isArray)
+                type = new Vb6Value.ValueType(type, true);
+            return false;
+        }
+        isNew = clause.NEW() != null;
+        if (clause.fieldLength() != null)
+            throw new NotImplementedException("fieldLength as type not implemented");
+        if (TryResolveDeclaredType(clause, isArray, out var declaredType, out var resolvedUserType))
+        {
+            if (isNew)
+                throw new VBCompileErrorException("As New requires a class type");
+            type = declaredType;
+            userType = resolvedUserType;
+            return true;
+        }
+        if (clause.type().complexType() is { } complex)
+        {
+            var name = complex.GetText();
+            if (IsClassTypeName(name))
+            {
+                if (isArray)
+                    throw new NotImplementedException($"Arrays of class '{name}' are not supported");
+                type = Vb6Value.ValueType.ClassInstance;
+                classTypeName = name;
+                return true;
+            }
+            throw new NotImplementedException("complex type as type not implemented");
+        }
+        if (isNew)
+            throw new VBCompileErrorException("As New requires a class type");
+        type = MapBaseType(clause.type().baseType());
+        if (isArray)
+            type = new Vb6Value.ValueType(type, true);
+        return true;
+    }
+
     public override object? VisitVariableStmt(VB6Parser.VariableStmtContext context)
     {
+        // VB7 M6 phase 1: `Dim WithEvents x As <type>` (or `Public /
+        // Private WithEvents x As <type>`) declares an event source. The
+        // source type is recorded by name only — there is no class model
+        // yet — and the variable gets a placeholder value so it exists in
+        // the module environment. RaiseEvent dispatches to
+        // `<var>_<EventName>` Subs (see StatementExecutor). A WithEvents
+        // variable may not be an array.
         if (context.WITHEVENTS() != null)
-            throw new NotImplementedException("WITHEVENTS not implemented");
+        {
+            foreach (var subStmt in context.variableListStmt().variableSubStmt())
+            {
+                if (subStmt.typeHint() != null)
+                    throw new NotImplementedException("WithEvents type hints not implemented");
+                if (subStmt.LPAREN() != null)
+                    throw new NotImplementedException("WithEvents array variables are not supported");
+                var name = subStmt.ambiguousIdentifier().GetText();
+                string? sourceType = null;
+                if (subStmt.asTypeClause() != null)
+                {
+                    var clause = subStmt.asTypeClause();
+                    // VB7 M6 phase 2: a WithEvents variable cannot be
+                    // declared As New (as in VB6).
+                    if (clause.NEW() != null)
+                        throw new VBCompileErrorException("WithEvents variable cannot be declared As New");
+                    sourceType = clause.type().GetText();
+                }
+                if (!WithEventsVariables.Exists(v => string.Equals(v.VarName, name, StringComparison.OrdinalIgnoreCase)))
+                    WithEventsVariables.Add((name, sourceType));
+                if (!rootEnv.TryGetVariableLocation(name, out _))
+                {
+                    // VB7 M6 phase 2: a WithEvents variable of a class
+                    // type starts as Nothing (a class instance); any
+                    // other source type keeps the EmptyVariant
+                    // placeholder (its type is not resolved).
+                    var value = sourceType != null && IsClassTypeName(sourceType)
+                        ? new Vb6Value(Vb6Value.ValueType.ClassInstance)
+                        : new Vb6Value(Vb6Value.ValueType.EmptyVariant);
+                    var location = state.Alloc(value);
+                    rootEnv.DefineVariable(name, location);
+                }
+            }
+            return default;
+        }
 
-        if (context.DIM() != null)
+        // VB7 M6 phase 2: in a class module, module-level variables are
+        // instance fields, not shared module variables. They are recorded
+        // here (one slot per instance, allocated when the instance is
+        // created) and never allocated in the root environment. `Dim` /
+        // `Private` is a private field; only `Public` is a public member.
+        if (IsClassModule && (context.DIM() != null || context.visibility() != null))
         {
             foreach (var subStmt in context.variableListStmt().variableSubStmt())
             {
                 if (subStmt.typeHint() != null)
                     throw new NotImplementedException("DIM type hints not implemented");
-                bool isArray = false;
-                List<(int, int)>? dimensions = null;
-                if (subStmt.LPAREN() != null && subStmt.RPAREN() != null) // array
+                var fieldName = subStmt.ambiguousIdentifier().GetText();
+                if (ClassFields.Exists(f => string.Equals(f.Name, fieldName, StringComparison.OrdinalIgnoreCase)))
+                    throw new VBCompileErrorException($"Duplicate field '{fieldName}' in class");
+                var (isArray, dimensions) = ParseLiteralDimensions(subStmt);
+                ResolveDeclaredType(subStmt, isArray, out var type, out var userType, out var classTypeName, out var isNew);
+                ClassFields.Add(new VBClassFieldDef
                 {
-                    isArray = true;
-                    if (subStmt.subscripts() != null)
-                    {
-                        dimensions = new List<(int, int)>();
-                        int arrayLowerBound;
-                        int arrayUpperBound;
-                        foreach (var dimension in subStmt.subscripts().subscript())
-                        {
-                            var size = dimension.valueStmt();
-                            if (size.Length == 2)
-                            {
-                                arrayLowerBound = int.Parse(size[0].GetText());
-                                arrayUpperBound = int.Parse(size[1].GetText());
-                            }
-                            else if (size.Length == 1)
-                            {
-                                arrayLowerBound = ArrayBase;
-                                arrayUpperBound = int.Parse(size[0].GetText());
-                            }
-                            else
-                                throw new VBCompileErrorException("Either specify upper bound or lower and upper bound");
-                            dimensions.Add((arrayLowerBound, arrayUpperBound));
-                        }
-                    }
-                }
+                    Name = fieldName,
+                    IsPublic = context.visibility()?.PUBLIC() != null,
+                    Type = type,
+                    UserType = userType,
+                    ClassTypeName = classTypeName,
+                    IsNew = isNew,
+                    IsArray = isArray,
+                    Dimensions = dimensions,
+                });
+            }
+            return default;
+        }
 
-                Vb6Value.ValueType type = Vb6Value.ValueType.EmptyVariant;
-                VBUserTypeDefinition? userType = null;
-                // True when TryResolveDeclaredType handled the As clause
-                // (Enum: `type` already holds the final, array-wrapped
-                // type; UDT: the value is built from `userType` instead).
-                var declaredTypeResolved = false;
-                if (subStmt.asTypeClause() != null)
-                {
-                    if (subStmt.asTypeClause().NEW() != null)
-                        throw new NotImplementedException("New as type not implemented");
-                    if (subStmt.asTypeClause().fieldLength() != null)
-                        throw new NotImplementedException("fieldLength as type not implemented");
-                    // VB7 M2 phase 3a: `Dim x As <EnumType>` is an Integer;
-                    // `Dim x As <UserType>` creates a UDT value.
-                    if (TryResolveDeclaredType(subStmt.asTypeClause(), isArray, out var declaredType, out userType))
-                    {
-                        type = declaredType;
-                        declaredTypeResolved = true;
-                    }
-                    else if (subStmt.asTypeClause().type().complexType() != null)
-                        throw new NotImplementedException("complex type as type not implemented");
-                    else
-                        type = MapBaseType(subStmt.asTypeClause().type().baseType());
-                }
-                if (isArray && !declaredTypeResolved)
-                    type = new Vb6Value.ValueType(type, true);
+        // VB7 M6 phase 1: module-level `Public x As ...` / `Private x As
+        // ...` behave like `Dim` (visibility is ignored; the variable is
+        // module-scoped either way). `Static` is still not supported at
+        // module level.
+        if (context.DIM() != null || context.visibility() != null)
+        {
+            foreach (var subStmt in context.variableListStmt().variableSubStmt())
+            {
+                if (subStmt.typeHint() != null)
+                    throw new NotImplementedException("DIM type hints not implemented");
+                var (isArray, dimensions) = ParseLiteralDimensions(subStmt);
+
+                ResolveDeclaredType(subStmt, isArray, out var type, out var userType, out var classTypeName, out var isNew);
 
                 Vb6Value value;
                 if (userType != null)
                     value = new Vb6Value(userType.CreateInstance());
+                else if (classTypeName != null)
+                {
+                    // VB7 M6 phase 2: `Dim x As <Class>` starts as
+                    // Nothing; `Dim x As New <Class>` is instantiated
+                    // when the module executes (see AutoNewVariables).
+                    value = new Vb6Value(Vb6Value.ValueType.ClassInstance);
+                    if (isNew)
+                        AutoNewVariables.Add((subStmt.ambiguousIdentifier().GetText(), classTypeName));
+                }
                 else
                     value = dimensions != null ? new Vb6Value(type, dimensions) : new Vb6Value(type);
                 // VB7 M2: an array declared with bounds (`Dim a(5)`) is
@@ -229,7 +401,6 @@ public class PrePass : VB6BaseVisitor<object?>
 
         return default;
     }
-
     public override object? VisitDeclareStmt(VB6Parser.DeclareStmtContext context)
         => throw new NotImplementedException("DECLARE not supported");
 
@@ -393,8 +564,70 @@ public class PrePass : VB6BaseVisitor<object?>
         }
     }
 
+    // VB7 M6 phase 1: `Event Name(arg As Type, ...)` registers the event
+    // with its parameter list so RaiseEvent can check the argument count
+    // and bind handler arguments. Visibility (Public/Private) is
+    // ignored. The event has no body and cannot be invoked as a
+    // procedure. Limits: events are module-scoped — a handler must be a
+    // `<WithEventsVar>_<EventName>` Sub in the same module, and the
+    // WithEvents variable's source type is not checked (no class model
+    // yet, so an event cannot be raised on a real object instance).
     public override object? VisitEventStmt(VB6Parser.EventStmtContext context)
-        => throw new NotImplementedException("Event not supported");
+    {
+        var procedure = new VBProcedure
+        {
+            Name = context.ambiguousIdentifier().GetText(),
+            Kind = VBProcedureKind.Event,
+            Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
+            Body = null,
+            IsPublic = IsPublicVisibility(context.visibility()),
+            CapturedEnv = rootEnv.Clone(),
+        };
+        Events[procedure.Name] = procedure;
+        return default;
+    }
+
+    // VB7 M6 phase 1: `Attribute VB_Name = "..."` header lines (real VB6
+    // .frm/.bas files) carry no runtime meaning for the interpreter, so
+    // they are accepted and ignored — here and in StatementExecutor, so
+    // they are harmless wherever they appear.
+    // VB7 M6 phase 2: in a class module the VB_Name attribute is the
+    // class name (the name `Dim x As <Class>` and `New <Class>` resolve).
+    public override object? VisitAttributeStmt(VB6Parser.AttributeStmtContext context)
+    {
+        if (context.implicitCallStmt_InStmt() is { } nameCall
+            && string.Equals(nameCall.GetText(), "VB_Name", StringComparison.OrdinalIgnoreCase)
+            && context.literal().Length > 0)
+        {
+            var literal = context.literal(0).GetText();
+            if (literal.Length >= 2 && literal[0] == '"' && literal[^1] == '"')
+                ClassName = literal.Substring(1, literal.Length - 2);
+        }
+        return default;
+    }
+
+    // VB7 M6 phase 2: `Implements <Interface>` in a class module records
+    // the interface; the implementing members (`<Interface>_<Member>`)
+    // are checked when the class is first instantiated (see
+    // VBClassDefinition.ValidateImplements). In a standard module
+    // Implements is invalid VB6; PrePass leaves it for StatementExecutor,
+    // which throws NotImplementedException when the module executes.
+    public override object? VisitImplementsStmt(VB6Parser.ImplementsStmtContext context)
+    {
+        if (IsClassModule)
+        {
+            var interfaceName = context.ambiguousIdentifier().GetText();
+            if (!ImplementedInterfaces.Exists(i => string.Equals(i, interfaceName, StringComparison.OrdinalIgnoreCase)))
+                ImplementedInterfaces.Add(interfaceName);
+        }
+        return default;
+    }
+
+    // VB7 M6 phase 2: members without a visibility keyword default to
+    // Public in VB6; only Private is non-public. (In standard modules
+    // visibility is ignored, as before.)
+    private static bool IsPublicVisibility(VB6Parser.VisibilityContext? visibility) =>
+        visibility == null || visibility.PRIVATE() == null;
 
     public override object? VisitMacroIfThenElseStmt(VB6Parser.MacroIfThenElseStmtContext context)
         => throw new NotImplementedException("macro if then else not supported");
@@ -405,7 +638,7 @@ public class PrePass : VB6BaseVisitor<object?>
         // for the subset that is supported and its limits).
         if (context.typeHint() != null)
             throw new NotImplementedException("Property type hints not implemented");
-        var (returnType, returnUserType) = VBProcedureSignature.ParseReturnType(context.asTypeClause(), this);
+        var (returnType, returnUserType, returnClassTypeName) = VBProcedureSignature.ParseReturnType(context.asTypeClause(), this);
         var procedure = new VBProcedure
         {
             Name = context.ambiguousIdentifier().GetText(),
@@ -413,6 +646,8 @@ public class PrePass : VB6BaseVisitor<object?>
             Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
             ReturnType = returnType,
             ReturnUserType = returnUserType,
+            ReturnClassTypeName = returnClassTypeName,
+            IsPublic = IsPublicVisibility(context.visibility()),
             Body = context.block(),
             CapturedEnv = rootEnv.Clone(),
         };
@@ -428,6 +663,7 @@ public class PrePass : VB6BaseVisitor<object?>
             Name = context.ambiguousIdentifier().GetText(),
             Kind = VBProcedureKind.PropertySet,
             Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
+            IsPublic = IsPublicVisibility(context.visibility()),
             Body = context.block(),
             CapturedEnv = rootEnv.Clone(),
         };
@@ -443,6 +679,7 @@ public class PrePass : VB6BaseVisitor<object?>
             Name = context.ambiguousIdentifier().GetText(),
             Kind = VBProcedureKind.PropertyLet,
             Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
+            IsPublic = IsPublicVisibility(context.visibility()),
             Body = context.block(),
             CapturedEnv = rootEnv.Clone(),
         };
@@ -505,6 +742,10 @@ public class PrePass : VB6BaseVisitor<object?>
             return Vb6Value.ValueType.Integer;
         if (baseType.VARIANT() != null)
             return Vb6Value.ValueType.EmptyVariant;
+        // VB7 M4 phase 1: `Dim x As Object` holds a .NET object from the
+        // bridge (or any CSharpProxyObject); it starts as Nothing (null).
+        if (baseType.OBJECT() != null)
+            return Vb6Value.ValueType.CSharpProxyObject;
         throw new NotImplementedException("base type " + baseType.GetChild(0) + " not implemented");
     }
 
@@ -512,7 +753,7 @@ public class PrePass : VB6BaseVisitor<object?>
     {
         // VB7 M2 phase 3b: register the Function with its parameter list
         // and return type; invocation is BasicInterpreter.InvokeProcedure.
-        var (returnType, returnUserType) = VBProcedureSignature.ParseReturnType(context.asTypeClause(), this);
+        var (returnType, returnUserType, returnClassTypeName) = VBProcedureSignature.ParseReturnType(context.asTypeClause(), this);
         var procedure = new VBProcedure
         {
             Name = context.ambiguousIdentifier().GetText(),
@@ -520,6 +761,8 @@ public class PrePass : VB6BaseVisitor<object?>
             Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
             ReturnType = returnType,
             ReturnUserType = returnUserType,
+            ReturnClassTypeName = returnClassTypeName,
+            IsPublic = IsPublicVisibility(context.visibility()),
             Body = context.block(),
             CapturedEnv = rootEnv.Clone(),
         };
@@ -539,6 +782,7 @@ public class PrePass : VB6BaseVisitor<object?>
             Name = context.ambiguousIdentifier().GetText(),
             Kind = VBProcedureKind.Sub,
             Parameters = VBProcedureSignature.ParseParameters(context.argList(), this),
+            IsPublic = IsPublicVisibility(context.visibility()),
             Body = context.block(),
             CapturedEnv = rootEnv.Clone(),
         };

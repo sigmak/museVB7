@@ -57,15 +57,52 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
 
         var tree = parser.startRule();
 
-        prepass = new PrePass(rootEnv, executionContext.State);
+        prepass = new PrePass(rootEnv, executionContext.State, executionContext.ClassRegistry);
         prepass.Visit(tree);
         // VB7 M2: string functions use the module's Option Compare mode
         // when their compare argument is omitted.
         BuiltIns.TextCompare = prepass.TextCompare;
+        // VB7 M6 phase 2: a class module registers itself in the shared
+        // registry, so later modules can declare variables of its type
+        // and create instances with New. Registration happens here (in
+        // the constructor, before Execute) so load order is simply
+        // "class module constructed first".
+        if (prepass.IsClassModule)
+        {
+            if (prepass.ClassName == null)
+                throw new VBCompileErrorException("Class module requires Attribute VB_Name = \"<ClassName>\"");
+            var definition = new VBClassDefinition
+            {
+                Name = prepass.ClassName,
+                Owner = this,
+                PrePass = prepass,
+            };
+            definition.Fields.AddRange(prepass.ClassFields);
+            definition.Implements.AddRange(prepass.ImplementedInterfaces);
+            executionContext.ClassRegistry.Register(definition);
+        }
     }
 
     public async Task Execute()
     {
+        // VB7 M6 phase 2: a class module has no runnable top-level code
+        // (its module-level statements are declarations); loading it only
+        // registers the class.
+        if (prepass.IsClassModule)
+            return;
+        // VB7 M6 phase 2: module-level `Dim x As New <Class>` creates the
+        // instance (and runs Class_Initialize) before any top-level
+        // statement runs. VB6 creates it on first use instead; the
+        // observable difference is only Class_Initialize timing.
+        foreach (var (varName, className) in prepass.AutoNewVariables)
+        {
+            if (!ExecutionContext.TryGetVariable(rootEnv, varName, out var current)
+                || current.Value is not VBClassInstance)
+            {
+                var instance = await NewClassInstance(className);
+                ExecutionContext.TryUpdateVariable(rootEnv, varName, new Vb6Value(instance));
+            }
+        }
         var statementExecutor = new StatementExecutor(this, rootEnv);
         foreach (var block in prepass.topLevelBlocks)
         {
@@ -86,7 +123,13 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
     // before. Returns the Function / Property Get result, or null for a
     // Sub / Property Let / Set. `callerExecutor` evaluates Optional
     // default values in the caller's environment.
-    public async Task<Vb6Value?> InvokeProcedure(VBProcedure proc, List<CallArg> args, ExpressionExecutor callerExecutor)
+    // VB7 M6 phase 2: `instance` is the class instance the procedure runs
+    // on (null for module-level procedures). Its fields are defined in
+    // the call environment (overriding any same-named captured slots), so
+    // the body sees per-instance state, and the StatementExecutor knows
+    // the current instance (for `Me` and for RaiseEvent on the instance).
+    public async Task<Vb6Value?> InvokeProcedure(VBProcedure proc, List<CallArg> args, ExpressionExecutor callerExecutor,
+        VBClassInstance? instance = null)
     {
         var parameters = proc.Parameters;
         var paramArray = parameters.Count > 0 && parameters[^1].IsParamArray ? parameters[^1] : null;
@@ -99,6 +142,14 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
                 $" (expected {(paramArray == null ? fixedParams.Count.ToString() : fixedParams.Count + " or more")}, got {args.Count})");
 
         var env = proc.CapturedEnv.Clone();
+        // VB7 M6 phase 2: instance fields shadow the captured environment
+        // (a class module's fields were never allocated there, but the
+        // override also protects against a same-named module variable).
+        if (instance != null)
+        {
+            foreach (var (fieldName, location) in instance.FieldLocations)
+                env.DefineVariable(fieldName, location);
+        }
         // ByRef array-element arguments: written back when the callee returns.
         var writebacks = new List<(VBArray Array, List<int> Indices, int Location)>();
 
@@ -147,7 +198,9 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
         {
             var defaultReturn = proc.ReturnUserType != null
                 ? new Vb6Value(proc.ReturnUserType.CreateInstance())
-                : new Vb6Value(proc.ReturnType ?? Vb6Value.ValueType.EmptyVariant);
+                : proc.ReturnClassTypeName != null
+                    ? new Vb6Value(Vb6Value.ValueType.ClassInstance)
+                    : new Vb6Value(proc.ReturnType ?? Vb6Value.ValueType.EmptyVariant);
             ExecutionContext.AllocVariable(env, proc.Name, defaultReturn);
             env.TryGetVariableLocation(proc.Name, out var location);
             returnLocation = location;
@@ -156,6 +209,10 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
         if (proc.Body != null)
         {
             var statementExecutor = new StatementExecutor(this, env);
+            // VB7 M6 phase 2: the body runs on the instance (see above).
+            statementExecutor.CurrentInstance = instance;
+            statementExecutor.CurrentClass = instance?.Definition;
+            statementExecutor.CurrentProcedure = proc;
             await statementExecutor.Execute(proc.Body);
         }
 
@@ -205,7 +262,77 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
     {
         if (param.UserType != null)
             return new Vb6Value(param.UserType.CreateInstance());
+        // VB7 M6 phase 2: an omitted class-typed parameter is Nothing.
+        if (param.ClassTypeName != null)
+            return new Vb6Value(Vb6Value.ValueType.ClassInstance);
         return new Vb6Value(param.Type);
+    }
+
+    // VB7 M6 phase 2: create an instance of a registered class by name,
+    // on the class's owning interpreter (field slots live in the owner's
+    // state; see VBClassInstance). Unknown name: a compile error, as in
+    // VB6 ("User-defined type not defined").
+    public async Task<VBClassInstance> NewClassInstance(string className)
+    {
+        if (!ExecutionContext.ClassRegistry.TryGet(className, out var definition))
+            throw new VBCompileErrorException($"Class '{className}' is not defined");
+        return await definition.Owner.CreateClassInstance(definition);
+    }
+
+    // VB7 M6 phase 2: create an instance of this class: one state slot
+    // per field (in this interpreter's state), `Implements` validation
+    // once, then `Class_Initialize` if the class defines one.
+    // `Class_Terminate` is never called (no deterministic destruction).
+    public async Task<VBClassInstance> CreateClassInstance(VBClassDefinition definition)
+    {
+        var instance = new VBClassInstance(definition, ExecutionContext.State);
+        foreach (var field in definition.Fields)
+        {
+            Vb6Value value;
+            if (field.ClassTypeName != null)
+            {
+                if (field.IsArray)
+                    throw new NotImplementedException($"Arrays of class '{field.ClassTypeName}' are not supported");
+                value = field.IsNew
+                    ? new Vb6Value(await NewClassInstance(field.ClassTypeName))
+                    : new Vb6Value(Vb6Value.ValueType.ClassInstance);
+            }
+            else if (field.UserType != null)
+                value = new Vb6Value(field.UserType.CreateInstance());
+            else if (field.IsArray)
+                value = field.Dimensions != null
+                    ? new Vb6Value(field.Type, field.Dimensions)
+                    : new Vb6Value(field.Type);
+            else
+                value = new Vb6Value(field.Type);
+            if (value.Value is VBArray array)
+                array.IsFixedSize = field.Dimensions != null;
+            instance.FieldLocations[field.Name] = ExecutionContext.State.Alloc(value);
+        }
+        definition.ValidateImplements(ExecutionContext.ClassRegistry);
+        if (definition.PrePass.Procedures.TryGetValue("Class_Initialize", out var init)
+            && init.Kind == VBProcedureKind.Sub)
+        {
+            // Class_Initialize takes no parameters; the executor is only
+            // needed for Optional default values, of which there are none.
+            await InvokeProcedure(init, [], new ExpressionExecutor(this, rootEnv), instance);
+        }
+        return instance;
+    }
+
+    // VB7 M6 phase 2: keep a WithEvents variable's subscription in sync
+    // with its value. Called after a `Set` assigns the variable: the old
+    // instance (if any) loses this variable as a subscriber, the new one
+    // (if any) gains it, so `RaiseEvent` inside a method of the instance
+    // dispatches to `<var>_<EventName>` handlers in this module.
+    public void UpdateWithEventsSubscription(string varName, Vb6Value oldValue, Vb6Value newValue)
+    {
+        if (!prepass.WithEventsVariables.Exists(v => string.Equals(v.VarName, varName, StringComparison.OrdinalIgnoreCase)))
+            return;
+        if (oldValue.Value is VBClassInstance oldInstance)
+            oldInstance.Unsubscribe(this, varName);
+        if (newValue.Value is VBClassInstance newInstance)
+            newInstance.Subscribe(this, varName);
     }
 
     public async Task ExecuteSub(string name, List<Vb6Value>? args = null, bool ignoreMissing = false)
