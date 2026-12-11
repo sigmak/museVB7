@@ -1,5 +1,8 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
+using System.Linq;
+using System.Text;
 using System.Threading.Tasks;
 using AvaloniaVisualBasic.Runtime.BuiltinTypes;
 using Classic.CommonControls.Dialogs;
@@ -733,6 +736,11 @@ public class VB6BuiltIns
         this.stdLib = stdLib;
     }
 
+    // VB7 M2: one shared Random for Rnd()/Randomize. VB6's Rnd returns values
+    // in [0, 1); Rnd(0) repeats the last value, Rnd(negative) reseeds.
+    private static Random rndRandom = new();
+    private static double lastRndValue;
+
     public async Task<Vb6Value?> EvaluateBuiltInFunction(string name, List<Vb6Value> args)
     {
         name = name.ToLower();
@@ -745,6 +753,55 @@ public class VB6BuiltIns
             "ubound" => UBound(args),
             "msgbox" => await MsgBox(args),
             "inputbox" => await InputBox(args),
+            // VB7 M2 P0: string functions
+            "len" => Len(args),
+            "left" => Left(args),
+            "right" => Right(args),
+            "trim" => Trim(args),
+            "ltrim" => LTrim(args),
+            "rtrim" => RTrim(args),
+            "instr" => InStr(args),
+            "replace" => Replace(args),
+            "split" => Split(args),
+            "join" => Join(args),
+            // VB7 M2 P0: conversion functions
+            "val" => Val(args),
+            "str" => Str(args),
+            "cstr" => CStr(args),
+            "cint" => CInt(args),
+            "clng" => CLng(args),
+            "cdbl" => CDbl(args),
+            "cbool" => CBool(args),
+            "cdate" => CDate(args),
+            // VB7 M2 P0: type checks
+            "isnumeric" => IsNumeric(args),
+            "isdate" => IsDate(args),
+            "isnull" => IsNull(args),
+            "isempty" => IsEmpty(args),
+            // VB7 M2 P0: math functions
+            "abs" => Abs(args),
+            "int" => Int(args),
+            "fix" => Fix(args),
+            "round" => Round(args),
+            "sqr" => Sqr(args),
+            "rnd" => Rnd(args),
+            // VB7 M2 P0: date/time functions
+            "format" => Format(args),
+            "now" => Now(args),
+            "date" => Date(args),
+            "time" => Time(args),
+            "year" => Year(args),
+            "month" => Month(args),
+            "day" => Day(args),
+            "hour" => Hour(args),
+            "minute" => Minute(args),
+            "second" => Second(args),
+            "dateadd" => DateAdd(args),
+            "datediff" => DateDiff(args),
+            // VB7 M2 P0: conditional functions
+            "iif" => IIf(args),
+            "choose" => Choose(args),
+            "switch" => Switch(args),
             _ => (Vb6Value?)null
         };
     }
@@ -875,6 +932,720 @@ public class VB6BuiltIns
         length = Math.Min(length, str.Length + 1 - start);
 
         return new Vb6Value(str.Substring(start - 1, length));
+    }
+
+    // ---- VB7 M2: coercion helpers (VB6 rules, invariant culture) ----
+
+    private static void RequireArgs(List<Vb6Value> args, int min, int max, string name)
+    {
+        if (args.Count < min || args.Count > max)
+            throw new Exception($"Error: {name} requires {(min == max ? min.ToString(CultureInfo.InvariantCulture) : min + " to " + max)} argument(s)");
+    }
+
+    private static bool AnyNull(List<Vb6Value> args)
+    {
+        foreach (var a in args)
+            if (a.IsNull)
+                return true;
+        return false;
+    }
+
+    private static bool IsNumericType(Vb6Value v)
+        => v.Type == Vb6Value.ValueType.Integer || v.Type == Vb6Value.ValueType.Single || v.Type == Vb6Value.ValueType.Double;
+
+    /// <summary>VB6 numeric parsing: plain numbers, "&amp;H" hex and "&amp;O" octal.</summary>
+    private static bool TryParseNumber(string text, out double result)
+    {
+        result = 0;
+        text = text.Trim();
+        if (text.Length == 0)
+            return false;
+        if (text.StartsWith("&H", StringComparison.OrdinalIgnoreCase))
+        {
+            var hex = text.Substring(2).TrimEnd('&');
+            if (hex.Length == 0 || !hex.All(c => (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')))
+                return false;
+            result = Convert.ToInt64(hex, 16);
+            return true;
+        }
+        if (text.StartsWith("&O", StringComparison.OrdinalIgnoreCase))
+        {
+            var oct = text.Substring(2).TrimEnd('&');
+            if (oct.Length == 0 || !oct.All(c => c >= '0' && c <= '7'))
+                return false;
+            result = Convert.ToInt64(oct, 8);
+            return true;
+        }
+        return double.TryParse(text, NumberStyles.Float | NumberStyles.AllowThousands, CultureInfo.InvariantCulture, out result);
+    }
+
+    private static double ToDouble(Vb6Value v)
+    {
+        if (v.IsNull)
+            throw new Exception("Invalid use of Null");
+        if (v.Type == Vb6Value.ValueType.Integer) return (int)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Single) return (float)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Double) return (double)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Boolean) return (bool)v.Value! ? -1 : 0;
+        if (v.Type == Vb6Value.ValueType.String)
+        {
+            if (TryParseNumber((string)v.Value!, out var d)) return d;
+            throw new Exception("Type mismatch");
+        }
+        if (v.Type == Vb6Value.ValueType.Date) return ((DateTime)v.Value!).ToOADate();
+        if (v.Type == Vb6Value.ValueType.EmptyVariant) return 0;
+        throw new Exception("Type mismatch");
+    }
+
+    /// <summary>VB6 string conversion: numbers without a leading space (unlike Str), True/False for Booleans.</summary>
+    private static string ToStringVb(Vb6Value v)
+    {
+        if (v.IsNull)
+            throw new Exception("Invalid use of Null");
+        if (v.Type == Vb6Value.ValueType.String) return (string)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Integer) return ((int)v.Value!).ToString(CultureInfo.InvariantCulture);
+        if (v.Type == Vb6Value.ValueType.Single) return ((float)v.Value!).ToString(CultureInfo.InvariantCulture);
+        if (v.Type == Vb6Value.ValueType.Double) return FormatDouble((double)v.Value!);
+        if (v.Type == Vb6Value.ValueType.Boolean) return (bool)v.Value! ? "True" : "False";
+        if (v.Type == Vb6Value.ValueType.Date) return ((DateTime)v.Value!).ToString(CultureInfo.InvariantCulture);
+        if (v.Type == Vb6Value.ValueType.EmptyVariant) return "";
+        throw new Exception("Type mismatch");
+    }
+
+    private static string FormatDouble(double d)
+        => d.ToString("G", CultureInfo.InvariantCulture);
+
+    private static bool ToBool(Vb6Value v)
+    {
+        if (v.IsNull)
+            throw new Exception("Invalid use of Null");
+        if (v.Type == Vb6Value.ValueType.Boolean) return (bool)v.Value!;
+        if (v.Type == Vb6Value.ValueType.String)
+        {
+            var s = ((string)v.Value!).Trim();
+            if (string.Equals(s, "True", StringComparison.OrdinalIgnoreCase)) return true;
+            if (string.Equals(s, "False", StringComparison.OrdinalIgnoreCase)) return false;
+            if (TryParseNumber(s, out var d)) return d != 0;
+            throw new Exception("Type mismatch");
+        }
+        if (v.Type == Vb6Value.ValueType.EmptyVariant) return false;
+        return ToDouble(v) != 0;
+    }
+
+    private static DateTime ToDateTime(Vb6Value v)
+    {
+        if (v.IsNull)
+            throw new Exception("Invalid use of Null");
+        if (v.Type == Vb6Value.ValueType.Date) return (DateTime)v.Value!;
+        if (v.Type == Vb6Value.ValueType.String)
+        {
+            if (DateTime.TryParse((string)v.Value!, CultureInfo.InvariantCulture, DateTimeStyles.None, out var dt)) return dt;
+            throw new Exception("Type mismatch");
+        }
+        if (IsNumericType(v) || v.Type == Vb6Value.ValueType.Boolean)
+            return DateTime.FromOADate(ToDouble(v));
+        if (v.Type == Vb6Value.ValueType.EmptyVariant) return new DateTime(1899, 12, 30);
+        throw new Exception("Type mismatch");
+    }
+
+    // ---- VB7 M2 P0: string functions ----
+
+    private static Vb6Value Len(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Len");
+        if (args[0].IsNull) return Vb6Value.Null;
+        // VB6 Len returns the number of bytes needed to store a value:
+        // characters for strings, storage size for scalars.
+        if (args[0].Type == Vb6Value.ValueType.String) return ((string)args[0].Value!).Length;
+        if (args[0].Type == Vb6Value.ValueType.Integer) return 2;
+        if (args[0].Type == Vb6Value.ValueType.Single) return 4;
+        if (args[0].Type == Vb6Value.ValueType.Double) return 8;
+        if (args[0].Type == Vb6Value.ValueType.Boolean) return 2;
+        if (args[0].Type == Vb6Value.ValueType.Date) return 8;
+        if (args[0].Type == Vb6Value.ValueType.EmptyVariant) return 0;
+        throw new Exception("Type mismatch");
+    }
+
+    private static Vb6Value Left(List<Vb6Value> args)
+    {
+        RequireArgs(args, 2, 2, "Left");
+        if (AnyNull(args)) return Vb6Value.Null;
+        var s = ToStringVb(args[0]);
+        var n = Convert.ToInt32(ToDouble(args[1]));
+        if (n <= 0) return "";
+        return s.Substring(0, Math.Min(n, s.Length));
+    }
+
+    private static Vb6Value Right(List<Vb6Value> args)
+    {
+        RequireArgs(args, 2, 2, "Right");
+        if (AnyNull(args)) return Vb6Value.Null;
+        var s = ToStringVb(args[0]);
+        var n = Convert.ToInt32(ToDouble(args[1]));
+        if (n <= 0) return "";
+        if (n >= s.Length) return s;
+        return s.Substring(s.Length - n);
+    }
+
+    private static Vb6Value Trim(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Trim");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToStringVb(args[0]).Trim(' ');
+    }
+
+    private static Vb6Value LTrim(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "LTrim");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToStringVb(args[0]).TrimStart(' ');
+    }
+
+    private static Vb6Value RTrim(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "RTrim");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToStringVb(args[0]).TrimEnd(' ');
+    }
+
+    private static Vb6Value InStr(List<Vb6Value> args)
+    {
+        RequireArgs(args, 2, 4, "InStr");
+        if (AnyNull(args)) return Vb6Value.Null;
+        int start = 1;
+        string string1, string2;
+        int compare = 0;
+        if (args.Count == 2)
+        {
+            string1 = ToStringVb(args[0]);
+            string2 = ToStringVb(args[1]);
+        }
+        else if (args.Count == 3 && args[0].Type == Vb6Value.ValueType.String)
+        {
+            // InStr(string1, string2, compare)
+            string1 = ToStringVb(args[0]);
+            string2 = ToStringVb(args[1]);
+            compare = Convert.ToInt32(ToDouble(args[2]));
+        }
+        else if (args.Count == 3)
+        {
+            start = Convert.ToInt32(ToDouble(args[0]));
+            string1 = ToStringVb(args[1]);
+            string2 = ToStringVb(args[2]);
+        }
+        else
+        {
+            start = Convert.ToInt32(ToDouble(args[0]));
+            string1 = ToStringVb(args[1]);
+            string2 = ToStringVb(args[2]);
+            compare = Convert.ToInt32(ToDouble(args[3]));
+        }
+        if (start < 1 || (compare != 0 && compare != 1))
+            throw new Exception("Invalid procedure call or argument");
+        if (string2.Length == 0) return start;
+        if (start > string1.Length) return 0;
+        var comparison = compare == 1 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var index = string1.IndexOf(string2, start - 1, comparison);
+        return index < 0 ? 0 : index + 1;
+    }
+
+    private static Vb6Value Replace(List<Vb6Value> args)
+    {
+        RequireArgs(args, 3, 6, "Replace");
+        if (AnyNull(args)) return Vb6Value.Null;
+        var expression = ToStringVb(args[0]);
+        var find = ToStringVb(args[1]);
+        var replacement = ToStringVb(args[2]);
+        var start = args.Count >= 4 ? Convert.ToInt32(ToDouble(args[3])) : 1;
+        var count = args.Count >= 5 ? Convert.ToInt32(ToDouble(args[4])) : -1;
+        var compare = args.Count >= 6 ? Convert.ToInt32(ToDouble(args[5])) : 0;
+        if (start < 1 || (compare != 0 && compare != 1))
+            throw new Exception("Invalid procedure call or argument");
+        if (find.Length == 0) return expression;
+        var comparison = compare == 1 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        var head = start > 1 ? expression.Substring(0, Math.Min(start - 1, expression.Length)) : "";
+        var tail = start > 1 ? expression.Substring(Math.Min(start - 1, expression.Length)) : expression;
+        var result = new StringBuilder();
+        var remaining = tail;
+        var replaced = 0;
+        while (count < 0 || replaced < count)
+        {
+            var idx = remaining.IndexOf(find, comparison);
+            if (idx < 0) break;
+            result.Append(remaining, 0, idx).Append(replacement);
+            remaining = remaining.Substring(idx + find.Length);
+            replaced++;
+        }
+        result.Append(remaining);
+        return head + result.ToString();
+    }
+
+    private static Vb6Value Split(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 4, "Split");
+        if (args[0].IsNull) return Vb6Value.Null;
+        var expression = ToStringVb(args[0]);
+        var delimiter = args.Count >= 2 ? ToStringVb(args[1]) : " ";
+        var limit = args.Count >= 3 ? Convert.ToInt32(ToDouble(args[2])) : -1;
+        var compare = args.Count >= 4 ? Convert.ToInt32(ToDouble(args[3])) : 0;
+        if (compare != 0 && compare != 1)
+            throw new Exception("Invalid procedure call or argument");
+        string[] parts;
+        if (limit == 0)
+        {
+            parts = Array.Empty<string>();
+        }
+        else if (delimiter.Length == 0)
+        {
+            parts = new string[expression.Length];
+            for (var i = 0; i < expression.Length; i++)
+                parts[i] = expression[i].ToString();
+        }
+        else
+        {
+            var comparison = compare == 1 ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            var list = new List<string>();
+            var rest = expression;
+            while (limit < 0 || list.Count < limit - 1)
+            {
+                var idx = rest.IndexOf(delimiter, comparison);
+                if (idx < 0) break;
+                list.Add(rest.Substring(0, idx));
+                rest = rest.Substring(idx + delimiter.Length);
+            }
+            list.Add(rest);
+            parts = list.ToArray();
+        }
+        var arrayType = new Vb6Value.ValueType(Vb6Value.ValueType.String, true);
+        var value = new Vb6Value(arrayType, new List<(int, int)> { (0, parts.Length - 1) });
+        var array = (VBArray)value.Value!;
+        for (var i = 0; i < parts.Length; i++)
+            array.SetValue(new[] { i }, new Vb6Value(parts[i]));
+        return value;
+    }
+
+    private static Vb6Value Join(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 2, "Join");
+        if (args[0].IsNull) return Vb6Value.Null;
+        if (args[0].Value is not VBArray array)
+            throw new Exception("Type mismatch, array expected");
+        var delimiter = args.Count >= 2 ? ToStringVb(args[1]) : " ";
+        var parts = new List<string>();
+        for (var i = array.LowerBound(); i <= array.UpperBound(); i++)
+        {
+            var element = array.GetValue(new[] { i });
+            if (element.IsNull)
+                throw new Exception("Invalid use of Null");
+            parts.Add(ToStringVb(element));
+        }
+        return string.Join(delimiter, parts);
+    }
+
+    // ---- VB7 M2 P0: conversion functions ----
+
+    /// <summary>VB6 Val: parses the leading number of a string, 0 if none.</summary>
+    private static Vb6Value Val(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Val");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return new Vb6Value(ParseLeadingNumber(ToStringVb(args[0])));
+    }
+
+    private static double ParseLeadingNumber(string text)
+    {
+        var i = 0;
+        while (i < text.Length && (text[i] == ' ' || text[i] == '\t')) i++;
+        if (i >= text.Length) return 0;
+        var sign = 1.0;
+        if (text[i] == '+' || text[i] == '-')
+        {
+            if (text[i] == '-') sign = -1;
+            i++;
+        }
+        if (i + 1 < text.Length && text[i] == '&' && (text[i + 1] == 'H' || text[i + 1] == 'h'))
+        {
+            var hex = "";
+            i += 2;
+            while (i < text.Length && ((text[i] >= '0' && text[i] <= '9') || (text[i] >= 'a' && text[i] <= 'f') || (text[i] >= 'A' && text[i] <= 'F')))
+            {
+                hex += text[i];
+                i++;
+            }
+            if (hex.Length == 0) return 0;
+            return sign * Convert.ToInt64(hex, 16);
+        }
+        if (i + 1 < text.Length && text[i] == '&' && (text[i + 1] == 'O' || text[i + 1] == 'o'))
+        {
+            var oct = "";
+            i += 2;
+            while (i < text.Length && text[i] >= '0' && text[i] <= '7')
+            {
+                oct += text[i];
+                i++;
+            }
+            if (oct.Length == 0) return 0;
+            return sign * Convert.ToInt64(oct, 8);
+        }
+        var start = i;
+        var hasDigits = false;
+        while (i < text.Length && char.IsDigit(text[i])) { i++; hasDigits = true; }
+        if (i < text.Length && text[i] == '.')
+        {
+            i++;
+            while (i < text.Length && char.IsDigit(text[i])) { i++; hasDigits = true; }
+        }
+        if (!hasDigits) return 0;
+        if (i < text.Length && (text[i] == 'e' || text[i] == 'E'))
+        {
+            var j = i + 1;
+            if (j < text.Length && (text[j] == '+' || text[j] == '-')) j++;
+            var k = j;
+            while (k < text.Length && char.IsDigit(text[k])) k++;
+            if (k > j) i = k;
+        }
+        var numberText = text.Substring(start, i - start);
+        if (double.TryParse(numberText, NumberStyles.Float, CultureInfo.InvariantCulture, out var d)) return sign * d;
+        return 0;
+    }
+
+    /// <summary>VB6 Str: a leading space for non-negative numbers, "-" for negative ones.</summary>
+    private static Vb6Value Str(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Str");
+        if (args[0].IsNull) return Vb6Value.Null;
+        var d = ToDouble(args[0]);
+        return d < 0 ? "-" + FormatDouble(-d) : " " + FormatDouble(d);
+    }
+
+    private static Vb6Value CStr(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "CStr");
+        return ToStringVb(args[0]);
+    }
+
+    /// <summary>VB6 CInt uses banker's rounding (half to even), like Convert.ToInt32.</summary>
+    private static Vb6Value CInt(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "CInt");
+        return Convert.ToInt32(ToDouble(args[0]));
+    }
+
+    /// <summary>VB6 CLng. Note: this interpreter stores Long as a 32-bit Integer,
+    /// so values outside the Int32 range raise an overflow error.</summary>
+    private static Vb6Value CLng(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "CLng");
+        var l = Convert.ToInt64(ToDouble(args[0]));
+        if (l > int.MaxValue || l < int.MinValue)
+            throw new Exception("Overflow");
+        return (int)l;
+    }
+
+    private static Vb6Value CDbl(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "CDbl");
+        return new Vb6Value(ToDouble(args[0]));
+    }
+
+    private static Vb6Value CBool(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "CBool");
+        return new Vb6Value(ToBool(args[0]));
+    }
+
+    private static Vb6Value CDate(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "CDate");
+        return new Vb6Value(ToDateTime(args[0]));
+    }
+
+    // ---- VB7 M2 P0: type checks ----
+
+    private static Vb6Value IsNumeric(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "IsNumeric");
+        var v = args[0];
+        if (v.IsNull || v.Type == Vb6Value.ValueType.EmptyVariant) return false;
+        if (IsNumericType(v)) return true;
+        if (v.Type == Vb6Value.ValueType.String)
+        {
+            var s = ((string)v.Value!).Trim();
+            if (s.Length == 0) return false;
+            return TryParseNumber(s, out _);
+        }
+        return false;
+    }
+
+    private static Vb6Value IsDate(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "IsDate");
+        var v = args[0];
+        if (v.IsNull || v.Type == Vb6Value.ValueType.EmptyVariant) return false;
+        if (v.Type == Vb6Value.ValueType.Date) return true;
+        if (v.Type == Vb6Value.ValueType.String)
+            return DateTime.TryParse((string)v.Value!, CultureInfo.InvariantCulture, DateTimeStyles.None, out _);
+        if (IsNumericType(v)) return true;
+        return false;
+    }
+
+    private static Vb6Value IsNull(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "IsNull");
+        return args[0].IsNull;
+    }
+
+    private static Vb6Value IsEmpty(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "IsEmpty");
+        return args[0].Type == Vb6Value.ValueType.EmptyVariant;
+    }
+
+    // ---- VB7 M2 P0: math functions ----
+
+    private static Vb6Value Abs(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Abs");
+        if (args[0].IsNull) return Vb6Value.Null;
+        if (args[0].Type == Vb6Value.ValueType.Integer) return Math.Abs((int)args[0].Value!);
+        if (args[0].Type == Vb6Value.ValueType.Single) return new Vb6Value(Math.Abs((float)args[0].Value!));
+        return new Vb6Value(Math.Abs(ToDouble(args[0])));
+    }
+
+    /// <summary>VB6 Int: the largest integer less than or equal to the number.</summary>
+    private static Vb6Value Int(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Int");
+        if (args[0].IsNull) return Vb6Value.Null;
+        if (args[0].Type == Vb6Value.ValueType.Integer) return args[0];
+        return new Vb6Value(Math.Floor(ToDouble(args[0])));
+    }
+
+    /// <summary>VB6 Fix: the integer part, truncated toward zero.</summary>
+    private static Vb6Value Fix(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Fix");
+        if (args[0].IsNull) return Vb6Value.Null;
+        if (args[0].Type == Vb6Value.ValueType.Integer) return args[0];
+        return new Vb6Value(Math.Truncate(ToDouble(args[0])));
+    }
+
+    /// <summary>VB6 Round uses banker's rounding (half to even).</summary>
+    private static Vb6Value Round(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 2, "Round");
+        if (AnyNull(args)) return Vb6Value.Null;
+        var digits = args.Count >= 2 ? Convert.ToInt32(ToDouble(args[1])) : 0;
+        if (digits < 0 || digits > 16)
+            throw new Exception("Invalid procedure call or argument");
+        return new Vb6Value(Math.Round(ToDouble(args[0]), digits, MidpointRounding.ToEven));
+    }
+
+    private static Vb6Value Sqr(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Sqr");
+        if (args[0].IsNull) return Vb6Value.Null;
+        var d = ToDouble(args[0]);
+        if (d < 0)
+            throw new Exception("Invalid procedure call or argument");
+        return new Vb6Value(Math.Sqrt(d));
+    }
+
+    private static Vb6Value Rnd(List<Vb6Value> args)
+    {
+        RequireArgs(args, 0, 1, "Rnd");
+        if (args.Count == 1 && !args[0].IsNull)
+        {
+            var seed = ToDouble(args[0]);
+            if (seed < 0)
+                rndRandom = new Random((int)seed);
+            else if (seed == 0)
+                return new Vb6Value(lastRndValue);
+        }
+        lastRndValue = rndRandom.NextDouble();
+        return new Vb6Value(lastRndValue);
+    }
+
+    // ---- VB7 M2 P0: date/time functions (subset of VB6 Format; see below) ----
+
+    private static Vb6Value Now(List<Vb6Value> args)
+    {
+        RequireArgs(args, 0, 0, "Now");
+        return new Vb6Value(DateTime.Now);
+    }
+
+    private static Vb6Value Date(List<Vb6Value> args)
+    {
+        RequireArgs(args, 0, 0, "Date");
+        return new Vb6Value(DateTime.Today);
+    }
+
+    private static Vb6Value Time(List<Vb6Value> args)
+    {
+        RequireArgs(args, 0, 0, "Time");
+        return new Vb6Value(DateTime.Now);
+    }
+
+    private static Vb6Value Year(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Year");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToDateTime(args[0]).Year;
+    }
+
+    private static Vb6Value Month(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Month");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToDateTime(args[0]).Month;
+    }
+
+    private static Vb6Value Day(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Day");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToDateTime(args[0]).Day;
+    }
+
+    private static Vb6Value Hour(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Hour");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToDateTime(args[0]).Hour;
+    }
+
+    private static Vb6Value Minute(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Minute");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToDateTime(args[0]).Minute;
+    }
+
+    private static Vb6Value Second(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "Second");
+        if (args[0].IsNull) return Vb6Value.Null;
+        return ToDateTime(args[0]).Second;
+    }
+
+    private static Vb6Value DateAdd(List<Vb6Value> args)
+    {
+        RequireArgs(args, 3, 3, "DateAdd");
+        if (AnyNull(args)) return Vb6Value.Null;
+        var interval = ToStringVb(args[0]).ToLowerInvariant();
+        var number = ToDouble(args[1]);
+        var date = ToDateTime(args[2]);
+        var result = interval switch
+        {
+            "yyyy" => date.AddYears((int)number),
+            "q" => date.AddMonths((int)number * 3),
+            "m" => date.AddMonths((int)number),
+            "y" or "d" or "w" => date.AddDays(number),
+            "ww" => date.AddDays(number * 7),
+            "h" => date.AddHours(number),
+            "n" => date.AddMinutes(number),
+            "s" => date.AddSeconds(number),
+            _ => throw new Exception("Invalid procedure call or argument")
+        };
+        return new Vb6Value(result);
+    }
+
+    private static Vb6Value DateDiff(List<Vb6Value> args)
+    {
+        RequireArgs(args, 3, 5, "DateDiff");
+        if (AnyNull(args)) return Vb6Value.Null;
+        var interval = ToStringVb(args[0]).ToLowerInvariant();
+        var d1 = ToDateTime(args[1]);
+        var d2 = ToDateTime(args[2]);
+        var span = d2 - d1;
+        // Day-based intervals count calendar days, not elapsed time.
+        var calendarDays = (d2.Date - d1.Date).Days;
+        var result = interval switch
+        {
+            "yyyy" => d2.Year - d1.Year,
+            "q" => (d2.Year - d1.Year) * 4 + (d2.Month - 1) / 3 - (d1.Month - 1) / 3,
+            "m" => (d2.Year - d1.Year) * 12 + d2.Month - d1.Month,
+            "y" or "d" => calendarDays,
+            // "w"/"ww" are whole weeks here; VB6's calendar-week counting
+            // (first day of week) is not implemented yet.
+            "w" or "ww" => calendarDays / 7,
+            "h" => (int)Math.Truncate(span.TotalHours),
+            "n" => (int)Math.Truncate(span.TotalMinutes),
+            "s" => (int)Math.Truncate(span.TotalSeconds),
+            _ => throw new Exception("Invalid procedure call or argument")
+        };
+        return result;
+    }
+
+    /// <summary>
+    /// VB6 Format, subset: .NET-compatible custom formats ("0.00", "#,##0.00",
+    /// "yyyy-MM-dd", ...) plus the named formats below. Full VB6 format
+    /// strings (e.g. "@", "&amp;", literal text quoting) are not supported yet.
+    /// </summary>
+    private static Vb6Value Format(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 2, "Format");
+        if (args[0].IsNull) return Vb6Value.Null;
+        if (args.Count == 1) return ToStringVb(args[0]);
+        var format = ToStringVb(args[1]);
+        if (format.Length == 0) return ToStringVb(args[0]);
+        if (args[0].Type == Vb6Value.ValueType.Date)
+        {
+            var dt = (DateTime)args[0].Value!;
+            return format switch
+            {
+                "General Date" => dt.ToString("G", CultureInfo.InvariantCulture),
+                "Long Date" => dt.ToString("D", CultureInfo.InvariantCulture),
+                "Short Date" => dt.ToString("d", CultureInfo.InvariantCulture),
+                "Long Time" => dt.ToString("T", CultureInfo.InvariantCulture),
+                "Short Time" => dt.ToString("t", CultureInfo.InvariantCulture),
+                _ => dt.ToString(format, CultureInfo.InvariantCulture)
+            };
+        }
+        if (IsNumericType(args[0]) || args[0].Type == Vb6Value.ValueType.Boolean)
+        {
+            var d = ToDouble(args[0]);
+            return format switch
+            {
+                "Currency" => d.ToString("C", CultureInfo.InvariantCulture),
+                "Percent" => d.ToString("P", CultureInfo.InvariantCulture),
+                "Yes/No" => d != 0 ? "Yes" : "No",
+                "True/False" => d != 0 ? "True" : "False",
+                "On/Off" => d != 0 ? "On" : "Off",
+                _ => d.ToString(format, CultureInfo.InvariantCulture)
+            };
+        }
+        return ToStringVb(args[0]);
+    }
+
+    // ---- VB7 M2 P0: conditional functions ----
+
+    private static Vb6Value IIf(List<Vb6Value> args)
+    {
+        RequireArgs(args, 3, 3, "IIf");
+        return ToBool(args[0]) ? args[1] : args[2];
+    }
+
+    private static Vb6Value Choose(List<Vb6Value> args)
+    {
+        if (args.Count < 2)
+            throw new Exception("Error: Choose requires at least two arguments");
+        if (args[0].IsNull) return Vb6Value.Null;
+        var index = Convert.ToInt32(ToDouble(args[0]));
+        if (index < 1 || index > args.Count - 1) return Vb6Value.Null;
+        return args[index];
+    }
+
+    private static Vb6Value Switch(List<Vb6Value> args)
+    {
+        if (args.Count % 2 != 0)
+            throw new Exception("Error: Switch requires an even number of arguments");
+        for (var i = 0; i < args.Count; i += 2)
+        {
+            if (args[i].IsNull) continue;
+            if (ToBool(args[i])) return args[i + 1];
+        }
+        return Vb6Value.Null;
     }
 
     public bool TryGetBuiltInConstant(string name, out Vb6Value constant)

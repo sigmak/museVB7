@@ -52,6 +52,9 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
     public Vb6Value(float value) : this(ValueType.Single, value) {}
     public Vb6Value(double value) : this(ValueType.Double, value) {}
     public Vb6Value(bool value) : this(ValueType.Boolean, value) {}
+    // VB7 M2: Date values are stored as System.DateTime. VB6's zero date
+    // (serial 0) is 1899-12-30, which is also the default value.
+    public Vb6Value(DateTime value) : this(ValueType.Date, value) {}
     public Vb6Value(string? value) : this(value == null ? ValueType.Null : ValueType.String, value) {}
 
     public Vb6Value(bool? b) : this(b.HasValue ? ValueType.Boolean : ValueType.Null, b) { }
@@ -87,7 +90,7 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
             return prim switch
             {
                 ValueTypePrimitive.Color => VBColor.FromColor(Colors.Black),
-                ValueTypePrimitive.Date => throw new NotImplementedException(),
+                ValueTypePrimitive.Date => new DateTime(1899, 12, 30),
                 ValueTypePrimitive.Double => 0.0,
                 ValueTypePrimitive.Single => 0.0f,
                 ValueTypePrimitive.File => throw new NotImplementedException(),
@@ -197,6 +200,9 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
 
     public static implicit operator Vb6Value(double value) =>
         new Vb6Value(ValueType.Double, value);
+
+    public static implicit operator Vb6Value(DateTime value) =>
+        new Vb6Value(ValueType.Date, value);
 
     public override string ToString()
     {

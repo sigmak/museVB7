@@ -73,9 +73,20 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         throw new NotImplementedException("Close not implemented");
     }
 
+    // VB7 M2: Const defines named constants at the point where the statement
+    // executes (top level or inside a Sub/Function). Limitation: a constant
+    // used before its Const statement (e.g. as a Dim bound earlier in the
+    // module) is not yet defined, and re-assignment is not yet blocked.
     public override async Task<ControlFlow> VisitConstStmt(VB6Parser.ConstStmtContext context)
     {
-        throw new NotImplementedException("Const not implemented");
+        foreach (var subStmt in context.constSubStmt())
+        {
+            if (subStmt.typeHint() != null)
+                throw new NotImplementedException("Const type hints not implemented");
+            var value = await expressionExecutor.EvaluateValue(subStmt.valueStmt());
+            interpreter.ExecutionContext.AllocVariable(currentEnv, subStmt.ambiguousIdentifier().GetText(), value);
+        }
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitDateStmt(VB6Parser.DateStmtContext context)
