@@ -616,7 +616,11 @@ variableSubStmt
    ;
 
 whileWendStmt
-   : WHILE WS valueStmt NEWLINE + block* NEWLINE* WEND
+   // VB7 M2: was `block*` — with more than one block the parser split
+   // `Debug.Print "x"` into a `Debug` block and a baseless `.Print` block
+   // (error 91 at run time). A single block holds all body statements,
+   // like the other loop constructs.
+   : WHILE WS valueStmt NEWLINE + block? NEWLINE* WEND
    ;
 
 widthStmt

@@ -741,6 +741,16 @@ public class VB6BuiltIns
     private static Random rndRandom = new();
     private static double lastRndValue;
 
+    // VB7 M2: sequential file I/O state, set by BasicInterpreter. Null
+    // when the interpreter was created without file support (never in
+    // practice: BasicInterpreter always sets it).
+    public VBFileIO? FileIO { get; set; }
+
+    // VB7 M2: `Option Compare Text` mode, set by BasicInterpreter from the
+    // PrePass. Used as the default compare argument of InStr / Replace /
+    // Split when the caller omits it.
+    public bool TextCompare { get; set; }
+
     public async Task<Vb6Value?> EvaluateBuiltInFunction(string name, List<Vb6Value> args)
     {
         name = name.ToLower();
@@ -802,6 +812,9 @@ public class VB6BuiltIns
             "iif" => IIf(args),
             "choose" => Choose(args),
             "switch" => Switch(args),
+            // VB7 M2: sequential file I/O functions
+            "eof" => Eof(args),
+            "freefile" => FreeFile(args),
             _ => (Vb6Value?)null
         };
     }
@@ -1108,13 +1121,14 @@ public class VB6BuiltIns
         return ToStringVb(args[0]).TrimEnd(' ');
     }
 
-    private static Vb6Value InStr(List<Vb6Value> args)
+    private Vb6Value InStr(List<Vb6Value> args)
     {
         RequireArgs(args, 2, 4, "InStr");
         if (AnyNull(args)) return Vb6Value.Null;
         int start = 1;
         string string1, string2;
-        int compare = 0;
+        // VB7 M2: omitted compare defaults to the module's Option Compare.
+        int compare = TextCompare ? 1 : 0;
         if (args.Count == 2)
         {
             string1 = ToStringVb(args[0]);
@@ -1149,7 +1163,7 @@ public class VB6BuiltIns
         return index < 0 ? 0 : index + 1;
     }
 
-    private static Vb6Value Replace(List<Vb6Value> args)
+    private Vb6Value Replace(List<Vb6Value> args)
     {
         RequireArgs(args, 3, 6, "Replace");
         if (AnyNull(args)) return Vb6Value.Null;
@@ -1158,7 +1172,7 @@ public class VB6BuiltIns
         var replacement = ToStringVb(args[2]);
         var start = args.Count >= 4 ? Convert.ToInt32(ToDouble(args[3])) : 1;
         var count = args.Count >= 5 ? Convert.ToInt32(ToDouble(args[4])) : -1;
-        var compare = args.Count >= 6 ? Convert.ToInt32(ToDouble(args[5])) : 0;
+        var compare = args.Count >= 6 ? Convert.ToInt32(ToDouble(args[5])) : (TextCompare ? 1 : 0);
         if (start < 1 || (compare != 0 && compare != 1))
             throw new Exception("Invalid procedure call or argument");
         if (find.Length == 0) return expression;
@@ -1180,14 +1194,14 @@ public class VB6BuiltIns
         return head + result.ToString();
     }
 
-    private static Vb6Value Split(List<Vb6Value> args)
+    private Vb6Value Split(List<Vb6Value> args)
     {
         RequireArgs(args, 1, 4, "Split");
         if (args[0].IsNull) return Vb6Value.Null;
         var expression = ToStringVb(args[0]);
         var delimiter = args.Count >= 2 ? ToStringVb(args[1]) : " ";
         var limit = args.Count >= 3 ? Convert.ToInt32(ToDouble(args[2])) : -1;
-        var compare = args.Count >= 4 ? Convert.ToInt32(ToDouble(args[3])) : 0;
+        var compare = args.Count >= 4 ? Convert.ToInt32(ToDouble(args[3])) : (TextCompare ? 1 : 0);
         if (compare != 0 && compare != 1)
             throw new Exception("Invalid procedure call or argument");
         string[] parts;
@@ -1646,6 +1660,26 @@ public class VB6BuiltIns
             if (ToBool(args[i])) return args[i + 1];
         }
         return Vb6Value.Null;
+    }
+
+    // VB7 M2: sequential file I/O functions. EOF(n) reports whether an
+    // Input-mode file is at end of file; FreeFile returns the lowest unused
+    // file number (1-255).
+    private Vb6Value Eof(List<Vb6Value> args)
+    {
+        RequireArgs(args, 1, 1, "EOF");
+        if (FileIO == null)
+            throw new Exception("File I/O is not available");
+        var fileNumber = Convert.ToInt32(ToDouble(args[0]));
+        return new Vb6Value(FileIO.Eof(fileNumber));
+    }
+
+    private Vb6Value FreeFile(List<Vb6Value> args)
+    {
+        RequireArgs(args, 0, 0, "FreeFile");
+        if (FileIO == null)
+            throw new Exception("File I/O is not available");
+        return new Vb6Value(FileIO.FreeFile());
     }
 
     public bool TryGetBuiltInConstant(string name, out Vb6Value constant)

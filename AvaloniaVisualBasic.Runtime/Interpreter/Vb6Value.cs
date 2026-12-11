@@ -12,7 +12,25 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
 {
     public bool Equals(Vb6Value other) => Type == other.Type && Equals(Value, other.Value);
 
-    public int? TryCompareTo(Vb6Value other)
+    // VB7 M2: text-aware equality for `Option Compare Text` (Select Case
+    // and relational operators). The == operator and GetHashCode stay
+    // binary (ordinal), so the hash contract is not broken.
+    public bool Equals(Vb6Value other, bool textCompare)
+    {
+        if (!textCompare)
+            return Equals(other);
+        if (Type != other.Type)
+            return false;
+        if (Type == ValueType.String)
+            return string.Equals((string)Value!, (string)other.Value!, StringComparison.OrdinalIgnoreCase);
+        return Equals(Value, other.Value);
+    }
+
+    public int? TryCompareTo(Vb6Value other) => TryCompareTo(other, textCompare: false);
+
+    // VB7 M2: textCompare=true uses case-insensitive string comparison,
+    // per `Option Compare Text`.
+    public int? TryCompareTo(Vb6Value other, bool textCompare)
     {
         if (Type != other.Type)
             return null;
@@ -24,7 +42,8 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
         else if (Type == ValueType.Double)
             return ((double)Value!).CompareTo((double)other.Value!);
         else if (Type == ValueType.String)
-            return String.Compare(((string)Value!), (string)other.Value!, StringComparison.Ordinal);
+            return String.Compare(((string)Value!), (string)other.Value!,
+                textCompare ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
         else if (Type == ValueType.Boolean)
             return ((bool)Value!).CompareTo((bool)other.Value!);
 
@@ -222,6 +241,62 @@ public class VBArray
 
     public bool IsDefined => bounds.Count > 0;
 
+    // VB7 M2: number of dimensions (0 for an unallocated dynamic array),
+    // and whether the array is fixed-size (declared `Dim a(5)`). A fixed
+    // array cannot be ReDim'd (VB6 error 10) and Erase resets its elements;
+    // a dynamic array can be ReDim'd and Erase deallocates it.
+    public int DimensionCount => bounds.Count;
+    public bool IsFixedSize { get; set; }
+    public IReadOnlyList<(int lbound, int ubound)> Bounds => bounds;
+
+    // The index of the first element (one entry per dimension).
+    public List<int> FirstIndex() => bounds.Select(b => b.lbound).ToList();
+
+    // VB7 M2: reset every element to the given default value (Erase on a
+    // fixed-size array).
+    public void ResetAll(Vb6Value defaultValue)
+    {
+        var indices = new int[bounds.Count];
+        ResetDimension(0, indices, defaultValue);
+    }
+
+    private void ResetDimension(int dimension, int[] indices, Vb6Value defaultValue)
+    {
+        if (dimension == bounds.Count)
+        {
+            SetValue(indices, defaultValue);
+            return;
+        }
+        for (var i = bounds[dimension].lbound; i <= bounds[dimension].ubound; i++)
+        {
+            indices[dimension] = i;
+            ResetDimension(dimension + 1, indices, defaultValue);
+        }
+    }
+
+    // VB7 M2: copy every element of `source` that also exists in this
+    // array (same index in bounds) — the core of ReDim Preserve.
+    public void CopyOverlappingFrom(VBArray source)
+    {
+        var indices = new int[source.bounds.Count];
+        CopyDimension(source, 0, indices);
+    }
+
+    private void CopyDimension(VBArray source, int dimension, int[] indices)
+    {
+        if (dimension == source.bounds.Count)
+        {
+            if (indices.Select((index, d) => index >= bounds[d].lbound && index <= bounds[d].ubound).All(inRange => inRange))
+                SetValue(indices, source.GetValue(indices));
+            return;
+        }
+        for (var i = source.bounds[dimension].lbound; i <= source.bounds[dimension].ubound; i++)
+        {
+            indices[dimension] = i;
+            CopyDimension(source, dimension + 1, indices);
+        }
+    }
+
     public VBArray()
     {
         array = [];
@@ -253,6 +328,10 @@ public class VBArray
 
     public Vb6Value GetValue(IReadOnlyList<int> index)
     {
+        // VB7 M2: a deallocated dynamic array (Erase) has no bounds; using
+        // it is run-time error 9, like any other out-of-range access.
+        if (!IsDefined)
+            throw new VBErrorRaisedException(9, "Subscript out of range");
         if (index.Count != bounds.Count)
             throw new VBCompileErrorException("Dimension doesn't match");
         object arr = array;
@@ -267,6 +346,8 @@ public class VBArray
 
     public void SetValue(IReadOnlyList<int> index, Vb6Value val)
     {
+        if (!IsDefined)
+            throw new VBErrorRaisedException(9, "Subscript out of range");
         if (index.Count != bounds.Count)
             throw new VBCompileErrorException("Dimension doesn't match");
         object arr = array;

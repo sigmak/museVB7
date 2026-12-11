@@ -11,6 +11,8 @@ public class PrePass : VB6BaseVisitor<object?>
     public List<VB6Parser.BlockContext> topLevelBlocks = new();
     public bool RequireVariableDefinitions { get; private set; }
     public int ArrayBase { get; private set; } = 0;
+    // VB7 M2: true after `Option Compare Text` in the module.
+    public bool TextCompare { get; private set; }
 
     public PrePass(ExecutionEnvironment rootEnv, ExecutionState state)
     {
@@ -32,7 +34,13 @@ public class PrePass : VB6BaseVisitor<object?>
     }
 
     public override object? VisitOptionCompareStmt(VB6Parser.OptionCompareStmtContext context)
-        => throw new NotImplementedException("Option compare not supported");
+    {
+        // VB7 M2: `Option Compare Text` makes string comparisons
+        // case-insensitive (=, <>, <, >, Select Case, and the default
+        // compare of InStr/Replace/Split). Binary (the default) is ordinal.
+        TextCompare = context.TEXT() != null;
+        return default;
+    }
 
     public override object? VisitOptionPrivateModuleStmt(VB6Parser.OptionPrivateModuleStmtContext context)
         => throw new NotImplementedException("Option private module not supported");
@@ -110,6 +118,10 @@ public class PrePass : VB6BaseVisitor<object?>
                     type = new Vb6Value.ValueType(type, true);
 
                 var value = dimensions != null ? new Vb6Value(type, dimensions) : new Vb6Value(type);
+                // VB7 M2: an array declared with bounds (`Dim a(5)`) is
+                // fixed-size; one declared without (`Dim a()`) is dynamic.
+                if (value.Value is VBArray declaredArray)
+                    declaredArray.IsFixedSize = dimensions != null;
                 var location = state.Alloc(value);
                 rootEnv.DefineVariable(subStmt.ambiguousIdentifier().GetText(), location);
             }

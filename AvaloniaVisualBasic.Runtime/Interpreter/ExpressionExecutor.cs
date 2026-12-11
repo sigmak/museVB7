@@ -14,7 +14,26 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     private readonly BasicInterpreter interpreter;
     private readonly ExecutionEnvironment env;
 
+    // VB7 M2: the stack of `With` block objects for the procedure currently
+    // executing. Set by StatementExecutor (which owns the stack); a member
+    // access with no base object (`.Text`) resolves against the top entry.
+    // Null when no With block is active.
+    public List<Vb6Value>? WithStack { get; set; }
+
     protected override Task<object?> DefaultResult { get; } = Task.FromResult<object?>(null);
+
+    // The VB6 `Err` object is not a declared variable: it is backed by the
+    // interpreter's shared error state.
+    private bool TryGetErrValue(string identifier, out Vb6Value value)
+    {
+        if (string.Equals(identifier, "Err", StringComparison.OrdinalIgnoreCase))
+        {
+            value = new Vb6Value(new VBErrObject(interpreter.ErrorState));
+            return true;
+        }
+        value = default;
+        return false;
+    }
 
     public ExpressionExecutor(BasicInterpreter interpreter,
         ExecutionEnvironment env)
@@ -195,6 +214,12 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             VBColor.TryParse(colorliteral.GetText(), out var color);
             return new Vb6Value(color);
         }
+        if (literalContext.literal().FILENUMBER() is { } filenumber)
+        {
+            // VB7 M2: file numbers like #1 in Open/Print/Input/Close.
+            var text = filenumber.GetText();
+            return new Vb6Value(int.Parse(text.Substring(1)));
+        }
         else
         {
             throw new NotImplementedException($"{literalContext.literal().GetChild(0)} literal is not supported");
@@ -204,6 +229,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     public override async Task<object?> VisitImplicitCallStmt_InStmt(VB6Parser.ImplicitCallStmt_InStmtContext context)
     {
         var identifier = await ExtractIdentifier(context.iCS_S_VariableOrProcedureCall()) ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
+        if (TryGetErrValue(identifier, out var errValue))
+            return errValue;
         if (!interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable))
             throw new VBVariableNotDefinedException(identifier);
         return variable;
@@ -212,6 +239,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     public override async Task<object?> VisitICS_S_VariableOrProcedureCall(VB6Parser.ICS_S_VariableOrProcedureCallContext context)
     {
         var identifier = await ExtractIdentifier(context);
+        if (TryGetErrValue(identifier, out var errValue))
+            return errValue;
         if (interpreter.ExecutionContext.TryGetVariable(env, identifier, out var var))
             return var;
         throw new VBVariableNotDefinedException(identifier);
@@ -227,12 +256,19 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 throw new NotImplementedException("dictionaryCallStmt is not supported");
             var identifier = varOrProcCall.ambiguousIdentifier().GetText();
 
+            if (TryGetErrValue(identifier, out var errValue))
+                return errValue;
+
             if (!interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable))
             {
                 if (interpreter.BuiltIns.TryGetBuiltInConstant(identifier, out var builtInConst))
                     return builtInConst;
-                else
-                    throw new VBVariableNotDefinedException(identifier);
+                // VB7 M2: a bare function name is a zero-argument call in
+                // VB6 (`FreeFile`, `Date`, `Timer`). Unknown names still
+                // raise "Variable not defined".
+                if (await interpreter.BuiltIns.EvaluateBuiltInFunction(identifier, []) is { } builtIn)
+                    return builtIn;
+                throw new VBVariableNotDefinedException(identifier);
             }
 
             return variable;
@@ -242,33 +278,57 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             if (membersCall.dictionaryCallStmt() != null)
                 throw new NotImplementedException($"dictionaryCall not supported");
 
+            Vb6Value variable;
             if (membersCall.iCS_S_VariableOrProcedureCall() is { } varOrProCall)
             {
-                var variable = await EvaluateValue(varOrProCall);
-
-                if (membersCall.iCS_S_MemberCall().Length != 1)
-                    throw new NotImplementedException("Only single member call (single dot) is supported as of now");
-
-                var memberIdentifier = membersCall.iCS_S_MemberCall()[0].GetText().TrimStart('.') ?? throw new VBRunTimeException(icsContext, VBStandardError.ObjectRequired, "Null member name");
-
-                if (variable.Type != Vb6Value.ValueType.Control ||
-                    variable.Value is not Control control)
-                    throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
-
-                var props = VBProperties.PropertiesByName.GetValueOrDefault(memberIdentifier, []);
-
-                foreach (var prop in props)
-                {
-                    if (AvaloniaInteroperability.TryGet(control, prop, out var value))
-                        return value;
-                }
-
-                throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
+                variable = await EvaluateValue(varOrProCall);
+            }
+            else if (membersCall.iCS_S_ProcedureOrArrayCall() is { } procOrArrayCall)
+            {
+                variable = await EvaluateValue(procOrArrayCall);
             }
             else
             {
-                throw new NotImplementedException($"{membersCall} is not implemented yet");
+                // VB7 M2: a member access with no base object (`.Text`) inside
+                // a `With` block resolves against the With object.
+                if (WithStack is { Count: > 0 })
+                    variable = WithStack[^1];
+                else
+                    throw new VBRunTimeException(icsContext, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                        "Member access with no object (no With block is active)");
             }
+
+            if (membersCall.iCS_S_MemberCall().Length != 1)
+                throw new NotImplementedException("Only single member call (single dot) is supported as of now");
+
+            var memberIdentifier = membersCall.iCS_S_MemberCall()[0].GetText().TrimStart('.') ?? throw new VBRunTimeException(icsContext, VBStandardError.ObjectRequired, "Null member name");
+
+            // VB7 M2: Err.Number / Err.Description / Err.Source.
+            if (variable.Type == Vb6Value.ValueType.CSharpProxyObject && variable.Value is VBErrObject errObj)
+            {
+                return memberIdentifier.ToLowerInvariant() switch
+                {
+                    "number" => new Vb6Value(errObj.State.Number),
+                    "description" => new Vb6Value(errObj.State.Description),
+                    "source" => new Vb6Value(errObj.State.Source),
+                    "lastdllerror" => new Vb6Value(0),
+                    _ => throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type),
+                };
+            }
+
+            if (variable.Type != Vb6Value.ValueType.Control ||
+                variable.Value is not Control control)
+                throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
+
+            var props = VBProperties.PropertiesByName.GetValueOrDefault(memberIdentifier, []);
+
+            foreach (var prop in props)
+            {
+                if (AvaloniaInteroperability.TryGet(control, prop, out var value))
+                    return value;
+            }
+
+            throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
         }
         else if (icsContext.implicitCallStmt_InStmt().iCS_S_ProcedureOrArrayCall() is { } procOrArrayCall)
         {
@@ -424,7 +484,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         var (leftValue, rightValue) = await GetTwoValuesSameTypesOrNull(context.valueStmt());
         if (leftValue.Type == Vb6Value.ValueType.Null || rightValue.Type == Vb6Value.ValueType.Null)
             return Vb6Value.Null;
-        return new Vb6Value(leftValue.Equals(rightValue));
+        // VB7 M2: `Option Compare Text` makes string = case-insensitive.
+        return new Vb6Value(leftValue.Equals(rightValue, interpreter.TextCompare));
     }
 
     public override async Task<object?> VisitVsNeq(VB6Parser.VsNeqContext context)
@@ -432,12 +493,21 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         var (leftValue, rightValue) = await GetTwoValuesSameTypesOrNull(context.valueStmt());
         if (leftValue.Type == Vb6Value.ValueType.Null || rightValue.Type == Vb6Value.ValueType.Null)
             return Vb6Value.Null;
-        return new Vb6Value(!leftValue.Equals(rightValue));
+        return new Vb6Value(!leftValue.Equals(rightValue, interpreter.TextCompare));
     }
+
+    // VB7 M2: string <, >, <=, >= were previously a TypeMismatch; they now
+    // compare with the module's Option Compare mode (Binary = ordinal,
+    // Text = case-insensitive).
+    private int CompareStrings(string left, string right) =>
+        string.Compare(left, right,
+            interpreter.TextCompare ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal);
 
     public override async Task<object?> VisitVsLt(VB6Parser.VsLtContext context)
     {
         var (leftValue, rightValue) = await GetTwoValuesSameTypes(context.valueStmt());
+        if (TryUnpack(leftValue, rightValue, out string leftStr, out string rightStr))
+            return (Vb6Value)(CompareStrings(leftStr, rightStr) < 0);
         if (TryUnpack(leftValue, rightValue, out int leftInt, out int rightInt))
             return (Vb6Value)(leftInt < rightInt);
         if (TryUnpack(leftValue, rightValue, out float leftFloat, out float rightFloat))
@@ -450,6 +520,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     public override async Task<object?> VisitVsGt(VB6Parser.VsGtContext context)
     {
         var (leftValue, rightValue) = await GetTwoValuesSameTypes(context.valueStmt());
+        if (TryUnpack(leftValue, rightValue, out string leftStr, out string rightStr))
+            return (Vb6Value)(CompareStrings(leftStr, rightStr) > 0);
         if (TryUnpack(leftValue, rightValue, out int leftInt, out int rightInt))
             return (Vb6Value)(leftInt > rightInt);
         if (TryUnpack(leftValue, rightValue, out float leftFloat, out float rightFloat))
@@ -462,6 +534,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     public override async Task<object?> VisitVsLeq(VB6Parser.VsLeqContext context)
     {
         var (leftValue, rightValue) = await GetTwoValuesSameTypes(context.valueStmt());
+        if (TryUnpack(leftValue, rightValue, out string leftStr, out string rightStr))
+            return (Vb6Value)(CompareStrings(leftStr, rightStr) <= 0);
         if (TryUnpack(leftValue, rightValue, out int leftInt, out int rightInt))
             return (Vb6Value)(leftInt <= rightInt);
         if (TryUnpack(leftValue, rightValue, out float leftFloat, out float rightFloat))
@@ -474,6 +548,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     public override async Task<object?> VisitVsGeq(VB6Parser.VsGeqContext context)
     {
         var (leftValue, rightValue) = await GetTwoValuesSameTypes(context.valueStmt());
+        if (TryUnpack(leftValue, rightValue, out string leftStr, out string rightStr))
+            return (Vb6Value)(CompareStrings(leftStr, rightStr) >= 0);
         if (TryUnpack(leftValue, rightValue, out int leftInt, out int rightInt))
             return (Vb6Value)(leftInt >= rightInt);
         if (TryUnpack(leftValue, rightValue, out float leftFloat, out float rightFloat))
