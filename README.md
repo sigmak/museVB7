@@ -4,16 +4,17 @@ vb6 문법에 .net을 지원되는 IDE 툴
 
 VB6 문법과 폼 모델을 유지하면서 .NET 10 위에서 동작하는 VB6 호환 IDE입니다. VB.NET이 아닙니다.
 
-원본은 [BAndysc/AvaloniaVisualBasic6](https://github.com/BAndysc/AvaloniaVisualBasic6)입니다. C#과 Avalonia로 만든 클래식 VB6 IDE와 언어의 재현이며, 이 저장소는 그 포크를 .NET 10으로 옮긴 VB7 프로토타입입니다.
+원본은 BAndysc/AvaloniaVisualBasic6입니다. C#과 Avalonia로 만든 클래식 VB6 IDE와 언어의 재현이며, 이 저장소는 그 포크를 .NET 10으로 옮긴 VB7 프로토타입입니다.
 
-## 현재 상태 (M1 완료)
+## 현재 상태 (M2 3단계 완료)
 
 - .NET 10 단일 타깃 (`net10.0`)
 - Avalonia 11.3.13, Classic.Avalonia 11.3.0.3, Dock 11.3.0.12, CommunityToolkit.Mvvm 8.4.0
 - 빌드: 경고 0개, 오류 0개
-- 테스트: 163/163 통과 (net10.0)
+- 테스트: 356/356 통과 (net10.0)
 - Desktop / Standalone(AOT) 퍼블리시 및 스모크 테스트 통과
-- M1 커밋: `6c3c177`
+- M2 3단계 커밋: `main` `351d45e`, `vb7/net10` `97432c5`
+- M2에서 추가된 것: P0 내장 함수 38개, `Const`, `#날짜#` 리터럴, `On Error GoTo`/`Resume`/`Err`, 파일 입출력, `With`, `While...Wend`, `Erase`/`ReDim Preserve`, `Option Compare`, `Enum`, `Type`, `Like`, `Randomize`, 함수/프로시저 인자 바인딩, `ByRef`/`ByVal`, `ParamArray`, `Property Get/Let/Set`
 
 ## 기능
 
@@ -38,15 +39,18 @@ dotnet publish AvaloniaVisualBasic.Desktop -f net10.0 -o bin/
 dotnet publish AvaloniaVisualBasic.Standalone -f net10.0 -o bin/standalone/
 ```
 
-ANTLR 빌드 오류가 나면 Java를 수동으로 설치하세요. 자세한 내용은 `workspace/vb7/BUILD-LOG.md`와 `VB7-FORK-PLAN.md`를 참고하세요.
+Windows 전용 솔루션으로 빌드할 수도 있습니다: `AvaloniaVisualBasic.Windows.sln`
 
-## 다음 단계 (M2)
+ANTLR 관련: 파서 생성 파일 6개가 `AvaloniaVisualBasic.Runtime/Interpreter/Grammar/Generated/`에 저장소에 포함되어 있고, `Antlr4BuildTasks`는 제거했습니다. 그래서 빌드에 Java나 ANTLR jar가 필요 없습니다. `VB6.g4`를 바꾸면 Linux에서 다시 생성해 `Generated/`에 넣어 주세요.
 
-- 언어 P0 완성, 내장 함수 추가
-- .NET 연동 다리 (`DotNet.Call` 등)
+## 다음 단계
+
+- M2 남은 것: `Event`, 클래스/`Implements`
+- M3: 컨트롤 완성
+- M4: .NET 연동 다리 (`DotNet.Call` 등)
 
 ## 출처와 권리
 
-- 원본: [AvaloniaVisualBasic6](https://github.com/BAndysc/AvaloniaVisualBasic6) (MIT)
+- 원본: AvaloniaVisualBasic6 (MIT)
 - Visual Basic 이름, 아이콘, 그래픽 권리는 Microsoft Corporation에 있습니다.
-- Thanks to [Avalonia](https://github.com/AvaloniaUI/Avalonia), [Dock by Wiesław Šoltés](https://github.com/wieslawsoltes/Dock), [Font by lou](http://fontstruct.com/fontstruct/show/1384746/ms-sans-serif)
+- Thanks to Avalonia, Dock by Wiesław Šoltés, Font by lou (fontstruct.com)
