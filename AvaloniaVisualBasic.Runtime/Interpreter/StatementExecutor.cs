@@ -519,6 +519,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         if (value.Type == Vb6Value.ValueType.ClassInstance)
             throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
                 $"Method '{identifier}' called on a Nothing object variable");
+        // VB7 M6 phase 3: `Call DotNet.Call(...)` / `Call dict.TryGetValue(...)`
+        // go through the detailed path so `ref`/`out` parameters write
+        // back into the caller's variables.
+        if (value.Value is DotNetBridgeProxy bridgeProxy)
+        {
+            var detailedArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+            var (_, bridgeWriteBacks) = bridgeProxy.CallWithDetailedArgs(identifier, detailedArgs);
+            DotNetBridge.ApplyWriteBacks(interpreter.ExecutionContext, detailedArgs, bridgeWriteBacks);
+            return default;
+        }
+        if (value.Value is DotNetObjectProxy objectProxy)
+        {
+            var detailedArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+            var (_, memberWriteBacks) = objectProxy.InvokeWithDetailedArgs(identifier, detailedArgs);
+            DotNetBridge.ApplyWriteBacks(interpreter.ExecutionContext, detailedArgs, memberWriteBacks);
+            return default;
+        }
         var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
 
         if (value.Type == Vb6Value.ValueType.CSharpProxyObject)
@@ -1681,6 +1698,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         if (value.Type == Vb6Value.ValueType.ClassInstance)
             throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
                 $"Method '{identifier}' called on a Nothing object variable");
+        // VB7 M6 phase 3: `dict.TryGetValue "k", v` (implicit form) goes
+        // through the detailed path so `ref`/`out` parameters write back
+        // into the caller's variables.
+        if (value.Value is DotNetBridgeProxy bridgeProxy)
+        {
+            var detailedArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+            var (_, bridgeWriteBacks) = bridgeProxy.CallWithDetailedArgs(identifier, detailedArgs);
+            DotNetBridge.ApplyWriteBacks(interpreter.ExecutionContext, detailedArgs, bridgeWriteBacks);
+            return default;
+        }
+        if (value.Value is DotNetObjectProxy objectProxy)
+        {
+            var detailedArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+            var (_, memberWriteBacks) = objectProxy.InvokeWithDetailedArgs(identifier, detailedArgs);
+            DotNetBridge.ApplyWriteBacks(interpreter.ExecutionContext, detailedArgs, memberWriteBacks);
+            return default;
+        }
         var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
 
         if (value.Type == Vb6Value.ValueType.CSharpProxyObject)

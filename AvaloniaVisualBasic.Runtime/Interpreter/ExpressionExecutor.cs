@@ -500,28 +500,54 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 throw new VBRunTimeException(icsContext, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
                     $"Member '{memberIdentifier}' accessed on a Nothing object variable");
 
-            if (memberProcCall != null)
-            {
-                memberArgs = memberProcCall.argsCall().Length == 1
-                    ? await EvaluateCallArgs(memberProcCall.argsCall(0))
-                    : new List<Vb6Value>();
-            }
-
-            // VB7 M4 phase 1: calls on the `DotNet` bridge object
+            // VB7 M6 phase 3: calls on the `DotNet` bridge object
             // (`DotNet.Call(...)`, `DotNet.New(...)`, `DotNet.Invoke(...)`,
-            // `DotNet.JsonSerialize(...)`, `DotNet.HttpGet(...)`).
+            // `DotNet.JsonSerialize(...)`, `DotNet.HttpGet(...)`,
+            // `DotNet.HttpPost(...)`, `DotNet.CallGeneric(...)`).
+            // Detailed (ByRef-capable) arguments are evaluated here, so
+            // `ref`/`out` parameters can write back into the caller's
+            // variables; the shared memberArgs computation below (values
+            // only) never runs for the bridge and arguments are evaluated
+            // exactly once.
             if (variable.Value is DotNetBridgeProxy bridgeProxy)
-                return bridgeProxy.CallWithResult(memberIdentifier, memberArgs ?? new List<Vb6Value>());
+            {
+                var detailedArgs = memberProcCall != null
+                    ? memberProcCall.argsCall().Length == 1
+                        ? await EvaluateCallArgsDetailed(memberProcCall.argsCall(0))
+                        : new List<CallArg>()
+                    : new List<CallArg>();
+                var (bridgeResult, bridgeWriteBacks) =
+                    bridgeProxy.CallWithDetailedArgs(memberIdentifier, detailedArgs);
+                DotNetBridge.ApplyWriteBacks(interpreter.ExecutionContext, detailedArgs, bridgeWriteBacks);
+                return bridgeResult;
+            }
 
             // VB7 M4 phase 1: member read on a .NET object created by the
             // bridge (`list.Count`, `list.ToString()`, `list.Add("x")` as
             // an expression). No parentheses = property get (falling back
             // to a parameterless method); with arguments = method call.
+            // VB7 M6 phase 3: with arguments, the call goes through the
+            // detailed path so `ref`/`out` parameters (e.g.
+            // `dict.TryGetValue("k", v)`) write back into the caller's
+            // variables.
             if (variable.Value is DotNetObjectProxy objectProxy)
             {
-                if (memberArgs == null)
+                if (memberProcCall == null)
                     return DotNetBridge.GetMember(objectProxy.Target, memberIdentifier);
-                return objectProxy.InvokeWithResult(memberIdentifier, memberArgs);
+                var detailedArgs = memberProcCall.argsCall().Length == 1
+                    ? await EvaluateCallArgsDetailed(memberProcCall.argsCall(0))
+                    : new List<CallArg>();
+                var (memberResult, memberWriteBacks) =
+                    objectProxy.InvokeWithDetailedArgs(memberIdentifier, detailedArgs);
+                DotNetBridge.ApplyWriteBacks(interpreter.ExecutionContext, detailedArgs, memberWriteBacks);
+                return memberResult;
+            }
+
+            if (memberProcCall != null)
+            {
+                memberArgs = memberProcCall.argsCall().Length == 1
+                    ? await EvaluateCallArgs(memberProcCall.argsCall(0))
+                    : new List<Vb6Value>();
             }
 
             // VB7 M2: Err.Number / Err.Description / Err.Source.

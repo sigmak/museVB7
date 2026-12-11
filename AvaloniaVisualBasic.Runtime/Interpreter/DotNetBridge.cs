@@ -2,13 +2,32 @@
 // `DotNet` builtin object (plan §5). No new VB6 keywords; the bridge is
 // exposed exactly like the `Err` object: the identifier `DotNet` resolves
 // to a DotNetBridgeProxy, and its members are Call / New / Invoke /
-// JsonSerialize / JsonDeserialize / HttpGet.
+// JsonSerialize / JsonDeserialize / HttpGet / HttpPost / CallGeneric.
 //
 //   text = DotNet.Call("System.IO.File", "ReadAllText", "C:\temp\hello.txt")
 //   Set list = DotNet.New("System.Collections.Generic.List`1[System.String]")
 //   Call DotNet.Invoke(list, "Add", "hello")
 //   json = DotNet.JsonSerialize(list)
 //   body = DotNet.HttpGet("https://example.com/api/hello")
+//
+// VB7 M6 phase 3: `ref`/`out` parameters and generic methods.
+//  - ref/out: no new syntax. VB6 passes ByRef by default, so a plain
+//    variable (or array element) passed to a `ref`/`out` parameter is
+//    written back after the call, exactly like a VB6 ByRef argument:
+//      ok = DotNet.Call("System.Int32", "TryParse", "42", x)  ' ok=True, x=42
+//    The interpreter evaluates bridge arguments with
+//    EvaluateCallArgsDetailed (which records the variable location), the
+//    bridge returns the updated values, and the executor writes them back.
+//    An expression in a ref/out slot (no variable to update) is discarded
+//    after the call, as in VB6. `out` parameters ignore the incoming value.
+//  - generic methods: DotNet.CallGeneric(type, member, typeArgs, args...),
+//    where typeArgs is a comma-separated list of .NET type names, e.g.
+//      arr = DotNet.CallGeneric("System.Linq.Enumerable", "ToArray", "System.String", list)
+//      s = DotNet.CallGeneric("System.Text.Json.JsonSerializer", "Deserialize", "System.String", json)
+//    Type arguments use .NET syntax, like DotNet.New already does.
+//  - HttpPost(url, body[, contentType[, timeoutSeconds]]): POST with a
+//    string body, returns the response body; default content type is
+//    "text/plain", default timeout 30s; errors map to Err 440 like HttpGet.
 //
 // Rules (plan §5.1/§5.3):
 //  - Value conversion lives only here (Vb6Value <-> .NET): String<->string,
@@ -25,15 +44,14 @@
 //
 // Deliberate v0.1 limits (see also BUILD-LOG.md):
 //  - Overload selection scores by argument count and conversion cost; it
-//    does not resolve `ref`/`out` parameters, generic methods, or
-//    ambiguous overloads (those raise error 450).
+//    does not resolve ambiguous overloads (those raise error 450).
 //  - Generic types must be named in .NET syntax, e.g.
 //    "System.Collections.Generic.List`1[System.String]".
 //  - `DotNet.Call` also answers a static *property* get with no arguments
 //    (so `DotNet.Call("System.Environment", "TickCount")` — the Declare
 //    replacement for GetTickCount — works); there is no static property
 //    setter in v0.1.
-//  - HttpGet is synchronous (a blocking wrapper around HttpClient).
+//  - HttpGet/HttpPost are synchronous (blocking wrappers around HttpClient).
 //  - A .NET `long` return value becomes a VB6 Integer when it fits in
 //    Int32, otherwise a Double (this interpreter stores VB6 Long as
 //    32-bit, as in M2).
@@ -48,6 +66,7 @@ using System.IO;
 using System.Linq;
 using System.Net.Http;
 using System.Reflection;
+using System.Text;
 using System.Text.Json;
 using System.Threading.Tasks;
 
@@ -73,6 +92,15 @@ public class DotNetBridgeProxy : ICSharpProxy
 
     public Vb6Value CallWithResult(string method, List<Vb6Value> args) =>
         DotNetBridge.Dispatch(method, args);
+
+    // VB7 M6 phase 3: the ref/out-capable form. The interpreter evaluates
+    // bridge arguments with EvaluateCallArgsDetailed (recording the
+    // variable location for plain variables / array elements) and applies
+    // the returned write-backs to the caller's variables. WriteBacks are
+    // indexed into the `args` list passed here.
+    public (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) CallWithDetailedArgs(
+        string method, List<CallArg> args) =>
+        DotNetBridge.DispatchDetailed(method, args);
 }
 
 // A .NET object created by `DotNet.New` (or returned by a bridge call),
@@ -99,6 +127,11 @@ public class DotNetObjectProxy : ICSharpProxy
     public Vb6Value InvokeWithResult(string method, List<Vb6Value> args) =>
         DotNetBridge.InvokeOn(Target, method, args);
 
+    // VB7 M6 phase 3: the ref/out-capable form (see DotNetBridgeProxy).
+    public (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) InvokeWithDetailedArgs(
+        string method, List<CallArg> args) =>
+        DotNetBridge.InvokeOnDetailed(Target, method, args);
+
     public Vb6Value GetProperty(string name) => DotNetBridge.GetPropertyOn(Target, name);
 
     public void SetProperty(string name, Vb6Value value) =>
@@ -112,7 +145,30 @@ public static class DotNetBridge
     private static readonly Dictionary<string, Type?> TypeCache = new(StringComparer.Ordinal);
     private static readonly Dictionary<(Type, string), MethodInfo[]> StaticMethodCache = new();
     private static readonly Dictionary<(Type, string), MethodInfo[]> InstanceMethodCache = new();
+    // VB7 M6 phase 3: generic method definitions (IsGenericMethodDefinition),
+    // kept apart from the non-generic caches above.
+    private static readonly Dictionary<(Type, string), MethodInfo[]> GenericStaticMethodCache = new();
     private static readonly Dictionary<(Type, string), ConstructorInfo[]> ConstructorCache = new();
+
+    // One bridge call whose ref/out write-backs the interpreter must apply
+    // to the caller's variables. WriteBacks are indexed into the CallArg
+    // list the call was made with.
+    internal static void ApplyWriteBacks(ModuleExecutionContext context,
+        List<CallArg> args, List<(int Index, Vb6Value Value)> writeBacks)
+    {
+        foreach (var (index, value) in writeBacks)
+        {
+            if (index < 0 || index >= args.Count)
+                continue;
+            var arg = args[index];
+            if (arg.VariableLocation is { } location)
+                context.State[location] = value;
+            else if (arg.ArrayElement is { } element)
+                element.Array.SetValue(element.Indices, value);
+            // No target (a literal or any other expression): the updated
+            // value is discarded, as in VB6 for a ByRef expression.
+        }
+    }
 
     // ---- Entry points (called from the proxies) ----
 
@@ -128,6 +184,8 @@ public static class DotNetBridge
                 "jsonserialize" => JsonSerialize(args),
                 "jsondeserialize" => JsonDeserialize(args),
                 "httpget" => HttpGet(args),
+                "httppost" => HttpPost(args),
+                "callgeneric" => CallGeneric(args),
                 _ => throw new VBErrorRaisedException(461,
                     $"Method or data member not found (DotNet.{method})", "DotNet"),
             };
@@ -142,20 +200,56 @@ public static class DotNetBridge
         }
     }
 
+    // VB7 M6 phase 3: the ref/out-capable dispatch. Only the method-call
+    // members produce write-backs (Call / Invoke / CallGeneric); the rest
+    // delegate to the value-based Dispatch with no write-backs.
+    internal static (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) DispatchDetailed(
+        string method, List<CallArg> args)
+    {
+        try
+        {
+            return method.ToLowerInvariant() switch
+            {
+                "call" => CallDetailed(args),
+                "invoke" => InvokeDetailed(args),
+                "callgeneric" => CallGenericDetailed(args),
+                _ => (Dispatch(method, args.Select(a => a.Value).ToList()),
+                    new List<(int, Vb6Value)>()),
+            };
+        }
+        catch (VBErrorRaisedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw MapError(ex);
+        }
+    }
+
     // DotNet.Call("System.IO.File", "ReadAllText", path)
     // args: type name, member name, method arguments...
-    private static Vb6Value Call(List<Vb6Value> args)
+    private static Vb6Value Call(List<Vb6Value> args) =>
+        CallDetailed(args.Select(CallArg.FromValue).ToList()).Result;
+
+    // VB7 M6 phase 3: ref/out-capable static call. Write-back indices are
+    // into the full `args` list (method arguments start at index 2).
+    private static (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) CallDetailed(
+        List<CallArg> args)
     {
         if (args.Count < 2)
             throw new VBErrorRaisedException(450,
                 "Wrong number of arguments (DotNet.Call needs a type name and a member name)", "DotNet");
-        var type = ResolveType(RequireString(args[0], "DotNet.Call type name"));
-        var memberName = RequireString(args[1], "DotNet.Call member name");
+        var type = ResolveType(RequireString(args[0].Value, "DotNet.Call type name"));
+        var memberName = RequireString(args[1].Value, "DotNet.Call member name");
         var callArgs = args.Skip(2).ToList();
 
         var method = SelectMethod(StaticMethods(type, memberName), callArgs);
         if (method != null)
-            return FromDotNet(InvokeMethod(method, null, callArgs));
+        {
+            var (result, converted) = InvokeMethod(method, null, callArgs);
+            return (FromDotNet(result), WriteBacksFor(method.GetParameters(), converted, offset: 2));
+        }
 
         // No static method matched: a static property get with no arguments
         // (e.g. System.Environment.TickCount — the Declare replacement).
@@ -164,10 +258,68 @@ public static class DotNetBridge
             var property = type.GetProperty(memberName,
                 BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
             if (property?.GetMethod != null)
-                return FromDotNet(property.GetValue(null));
+                return (FromDotNet(property.GetValue(null)), new List<(int, Vb6Value)>());
         }
         throw new VBErrorRaisedException(438,
             $"Object doesn't support this property or method ({type.FullName}.{memberName})", "DotNet");
+    }
+
+    // VB7 M6 phase 3: DotNet.CallGeneric(type, member, typeArgs, args...)
+    // calls a generic method. typeArgs is a comma-separated list of .NET
+    // type names, e.g. "System.String" or
+    // "System.String,System.Collections.Generic.List`1[System.Int32]".
+    // The value-based entry (used by the proxies' value paths) discards
+    // ref/out write-backs; the detailed entry returns them (offset 3).
+    private static Vb6Value CallGeneric(List<Vb6Value> args) =>
+        CallGenericDetailed(args.Select(CallArg.FromValue).ToList()).Result;
+
+    private static (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) CallGenericDetailed(
+        List<CallArg> args)
+    {
+        if (args.Count < 3)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.CallGeneric needs a type name, a member name and type arguments)", "DotNet");
+        var type = ResolveType(RequireString(args[0].Value, "DotNet.CallGeneric type name"));
+        var memberName = RequireString(args[1].Value, "DotNet.CallGeneric member name");
+        var typeArgs = ParseTypeArgs(RequireString(args[2].Value, "DotNet.CallGeneric type arguments"))
+            .Select(ResolveType).ToArray();
+        var callArgs = args.Skip(3).ToList();
+
+        var method = SelectGenericMethod(GenericStaticMethods(type, memberName), typeArgs, callArgs);
+        if (method == null)
+            throw new VBErrorRaisedException(438,
+                $"Object doesn't support this property or method ({type.FullName}.{memberName} with {typeArgs.Length} type argument(s))", "DotNet");
+        var (result, converted) = InvokeMethod(method, null, callArgs);
+        return (FromDotNet(result), WriteBacksFor(method.GetParameters(), converted, offset: 3));
+    }
+
+    // Splits a comma-separated type-argument list, ignoring commas inside
+    // `[...]` (nested generic arguments, e.g. Dictionary`2[String,Int32]).
+    internal static List<string> ParseTypeArgs(string typeArgs)
+    {
+        var result = new List<string>();
+        var depth = 0;
+        var current = new StringBuilder();
+        foreach (var ch in typeArgs)
+        {
+            if (ch == '[')
+                depth++;
+            else if (ch == ']')
+                depth--;
+            if (ch == ',' && depth == 0)
+            {
+                result.Add(current.ToString().Trim());
+                current.Clear();
+            }
+            else
+            {
+                current.Append(ch);
+            }
+        }
+        var last = current.ToString().Trim();
+        if (last.Length > 0)
+            result.Add(last);
+        return result;
     }
 
     // DotNet.New("System.Collections.Generic.List`1[System.String]", ctor args...)
@@ -180,7 +332,7 @@ public static class DotNetBridge
         if (type.IsAbstract || type.IsInterface)
             throw new VBErrorRaisedException(429,
                 $"Object can't be created ({type.FullName} is abstract or an interface)", "DotNet");
-        var ctorArgs = args.Skip(1).ToList();
+        var ctorArgs = args.Skip(1).Select(CallArg.FromValue).ToList();
         var ctor = SelectConstructor(type, ctorArgs)
             ?? throw new VBErrorRaisedException(450,
                 $"Wrong number of arguments or invalid property assignment (no constructor of {type.FullName} takes {ctorArgs.Count} argument(s))", "DotNet");
@@ -196,28 +348,41 @@ public static class DotNetBridge
     }
 
     // DotNet.Invoke(obj, "Add", "hello") — args: object, member name, args...
-    private static Vb6Value Invoke(List<Vb6Value> args)
+    private static Vb6Value Invoke(List<Vb6Value> args) =>
+        InvokeDetailed(args.Select(CallArg.FromValue).ToList()).Result;
+
+    // VB7 M6 phase 3: ref/out-capable instance call (write-back indices
+    // into the full `args` list; method arguments start at index 2).
+    private static (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) InvokeDetailed(
+        List<CallArg> args)
     {
         if (args.Count < 2)
             throw new VBErrorRaisedException(450,
                 "Wrong number of arguments (DotNet.Invoke needs an object and a member name)", "DotNet");
-        var target = RequireObject(args[0], "DotNet.Invoke object");
-        var memberName = RequireString(args[1], "DotNet.Invoke member name");
-        return InvokeOn(target, memberName, args.Skip(2).ToList());
+        var target = RequireObject(args[0].Value, "DotNet.Invoke object");
+        var memberName = RequireString(args[1].Value, "DotNet.Invoke member name");
+        return InvokeOnDetailed(target, memberName, args.Skip(2).ToList(), offset: 2);
     }
 
-    internal static Vb6Value InvokeOn(object target, string memberName, List<Vb6Value> args)
+    internal static Vb6Value InvokeOn(object target, string memberName, List<Vb6Value> args) =>
+        InvokeOnDetailed(target, memberName, args.Select(CallArg.FromValue).ToList(), offset: 0).Result;
+
+    internal static (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) InvokeOnDetailed(
+        object target, string memberName, List<CallArg> args, int offset = 0)
     {
         try
         {
             var type = target.GetType();
             var method = SelectMethod(InstanceMethods(type, memberName), args);
             if (method != null)
-                return FromDotNet(InvokeMethod(method, target, args));
+            {
+                var (result, converted) = InvokeMethod(method, target, args);
+                return (FromDotNet(result), WriteBacksFor(method.GetParameters(), converted, offset));
+            }
 
             // No method matched: a property get with no arguments.
             if (args.Count == 0)
-                return GetPropertyOn(target, memberName);
+                return (GetPropertyOn(target, memberName), new List<(int, Vb6Value)>());
 
             throw new VBErrorRaisedException(438,
                 $"Object doesn't support this property or method ({type.FullName}.{memberName})", "DotNet");
@@ -327,24 +492,56 @@ public static class DotNetBridge
                 "Wrong number of arguments (DotNet.HttpGet needs a URL)", "DotNet");
         var url = RequireString(args[0], "DotNet.HttpGet URL");
         var timeoutSeconds = args.Count == 2 ? Convert.ToInt32(ToDouble(args[1])) : 30;
+        return DoHttp(url, timeoutSeconds, "HttpGet",
+            client => client.GetStringAsync(url));
+    }
+
+    // VB7 M6 phase 3: DotNet.HttpPost(url, body[, contentType[,
+    // timeoutSeconds]]) — POST with a string body, returns the response
+    // body as a String. Default content type "text/plain", default
+    // timeout 30s. Errors map to Err 440, like HttpGet.
+    private static Vb6Value HttpPost(List<Vb6Value> args)
+    {
+        if (args.Count is < 2 or > 4)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.HttpPost needs a URL and a body)", "DotNet");
+        var url = RequireString(args[0], "DotNet.HttpPost URL");
+        var body = RequireString(args[1], "DotNet.HttpPost body");
+        var contentType = args.Count >= 3 ? RequireString(args[2], "DotNet.HttpPost content type") : "text/plain";
+        var timeoutSeconds = args.Count == 4 ? Convert.ToInt32(ToDouble(args[3])) : 30;
+        return DoHttp(url, timeoutSeconds, "HttpPost", async client =>
+        {
+            using var content = new StringContent(body, Encoding.UTF8, contentType);
+            using var response = await client.PostAsync(url, content);
+            response.EnsureSuccessStatusCode();
+            return await response.Content.ReadAsStringAsync();
+        });
+    }
+
+    // Shared synchronous HTTP wrapper for HttpGet / HttpPost: one
+    // HttpClient per call, timeout and request failures as Err 440.
+    private static Vb6Value DoHttp(string url, int timeoutSeconds, string methodName,
+        Func<HttpClient, Task<string>> send)
+    {
         if (timeoutSeconds <= 0)
-            throw new VBErrorRaisedException(5, "Invalid procedure call or argument (HttpGet timeout must be positive)", "DotNet");
+            throw new VBErrorRaisedException(5,
+                $"Invalid procedure call or argument (DotNet.{methodName} timeout must be positive)", "DotNet");
         using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
         try
         {
-            var body = client.GetStringAsync(url).GetAwaiter().GetResult();
+            var body = send(client).GetAwaiter().GetResult();
             return new Vb6Value(body);
         }
         catch (TaskCanceledException)
         {
             // HttpClient surfaces a timeout as a (Task)CanceledException.
             throw new VBErrorRaisedException(440,
-                $"Automation error (DotNet.HttpGet timed out after {timeoutSeconds}s: {url})", "DotNet");
+                $"Automation error (DotNet.{methodName} timed out after {timeoutSeconds}s: {url})", "DotNet");
         }
         catch (HttpRequestException ex)
         {
             throw new VBErrorRaisedException(440,
-                $"Automation error (DotNet.HttpGet failed: {ex.Message})", "DotNet");
+                $"Automation error (DotNet.{methodName} failed: {ex.Message})", "DotNet");
         }
     }
 
@@ -429,12 +626,69 @@ public static class DotNetBridge
         return methods;
     }
 
+    // VB7 M6 phase 3: generic method *definitions* for CallGeneric.
+    private static MethodInfo[] GenericStaticMethods(Type type, string name)
+    {
+        var key = (type, name.ToLowerInvariant());
+        if (!GenericStaticMethodCache.TryGetValue(key, out var methods))
+        {
+            methods = type.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .Where(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && m.IsGenericMethodDefinition)
+                .ToArray();
+            GenericStaticMethodCache[key] = methods;
+        }
+        return methods;
+    }
+
+    // VB7 M6 phase 3: picks a generic method by closing each definition
+    // whose arity matches the type-argument count, then scoring the closed
+    // methods like any other overload. A definition whose type arguments
+    // violate its constraints simply does not match.
+    private static MethodInfo? SelectGenericMethod(MethodInfo[] definitions, Type[] typeArgs, List<CallArg> args)
+    {
+        var constructed = new List<MethodInfo>();
+        foreach (var definition in definitions)
+        {
+            if (definition.GetGenericArguments().Length != typeArgs.Length)
+                continue;
+            try
+            {
+                constructed.Add(definition.MakeGenericMethod(typeArgs));
+            }
+            catch (ArgumentException)
+            {
+                // Type arguments violate the definition's constraints.
+            }
+        }
+        return SelectMethod(constructed.ToArray(), args);
+    }
+
+    // VB7 M6 phase 3: after a reflective call, the converted argument
+    // array holds the updated values of `ref`/`out` parameters (reflection
+    // writes them back into the array). `offset` is the index of the first
+    // method argument in the caller's CallArg list (2 for Call/Invoke,
+    // 3 for CallGeneric, 0 for a direct member call).
+    private static List<(int Index, Vb6Value Value)> WriteBacksFor(
+        ParameterInfo[] parameters, object?[] converted, int offset)
+    {
+        var writeBacks = new List<(int, Vb6Value)>();
+        for (var i = 0; i < parameters.Length && i < converted.Length; i++)
+        {
+            if (parameters[i].ParameterType.IsByRef)
+                writeBacks.Add((offset + i, FromDotNet(converted[i])));
+        }
+        return writeBacks;
+    }
+
     // Picks the best overload by argument count, then by conversion cost
     // (exact type match beats numeric widening beats object). Ties on
     // conversion cost are broken the way C# does: a normal-form overload
     // beats an expanded `params` form, and fewer parameters beat more.
     // A genuine tie (identical cost and shape) raises error 450.
-    private static MethodInfo? SelectMethod(MethodInfo[] candidates, List<Vb6Value> args)
+    // VB7 M6 phase 3: arguments are CallArgs so ref/out write-backs can
+    // be traced to the caller's variables; only the Value is scored.
+    private static MethodInfo? SelectMethod(MethodInfo[] candidates, List<CallArg> args)
     {
         MethodInfo? best = null;
         var bestCost = int.MaxValue;
@@ -462,7 +716,7 @@ public static class DotNetBridge
         return best;
     }
 
-    private static ConstructorInfo? SelectConstructor(Type type, List<Vb6Value> args)
+    private static ConstructorInfo? SelectConstructor(Type type, List<CallArg> args)
     {
         var key = (type, ".ctor");
         if (!ConstructorCache.TryGetValue(key, out var ctors))
@@ -499,9 +753,11 @@ public static class DotNetBridge
     // Scores a parameter list against the call arguments. Handles a
     // trailing `params T[]` (extra arguments score against T) and trailing
     // optional parameters (a short call fills them with defaults). Returns
-    // false when the arguments cannot be converted at all. `ref`/`out`
-    // parameters are not supported in v0.1.
-    private static bool TryScore(ParameterInfo[] parameters, List<Vb6Value> args, out int cost, out int tiebreak)
+    // false when the arguments cannot be converted at all.
+    // VB7 M6 phase 3: `ref`/`out` parameters are scored against their
+    // element type. An `out` parameter needs no input value (cost 0);
+    // a `ref` parameter scores its incoming value like a normal argument.
+    private static bool TryScore(ParameterInfo[] parameters, List<CallArg> args, out int cost, out int tiebreak)
     {
         cost = 0;
         // Tie-break: an expanded `params` form loses to a normal form,
@@ -513,10 +769,8 @@ public static class DotNetBridge
         // allows) scores against the array type itself, not element-wise.
         var arrayPassedAsParams = hasParamsArray
             && args.Count == parameters.Length
-            && args[^1].Value is VBArray;
+            && args[^1].Value.Value is VBArray;
         var fixedCount = hasParamsArray && !arrayPassedAsParams ? parameters.Length - 1 : parameters.Length;
-        if (parameters.Any(p => p.IsOut || (p.ParameterType.IsByRef && !p.IsIn)))
-            return false;
         if (args.Count < fixedCount)
         {
             // A short call is allowed only when every missing parameter
@@ -540,7 +794,10 @@ public static class DotNetBridge
                 target = parameters[^1].ParameterType.GetElementType()!;
             else
                 target = parameters[i].ParameterType;
-            var argCost = ConversionCost(args[i], target);
+            // An `out` parameter takes no input: always convertible.
+            if (i < parameters.Length && IsOutParameter(parameters[i]))
+                continue;
+            var argCost = ConversionCost(args[i].Value, target);
             if (argCost >= 100)
                 return false;
             cost += argCost;
@@ -551,19 +808,28 @@ public static class DotNetBridge
         return true;
     }
 
-    private static object?[] ConvertArgs(List<Vb6Value> args, ParameterInfo[] parameters)
+    // True for an `out` parameter: by-ref with IsOut set and IsIn unset.
+    // (`ref` parameters are by-ref with both IsIn and IsOut set.)
+    internal static bool IsOutParameter(ParameterInfo parameter) =>
+        parameter.IsOut && !parameter.IsIn;
+
+    private static object?[] ConvertArgs(List<CallArg> args, ParameterInfo[] parameters)
     {
         var hasParamsArray = parameters.Length > 0
             && parameters[^1].GetCustomAttribute<ParamArrayAttribute>() != null;
         var arrayPassedAsParams = hasParamsArray
             && args.Count == parameters.Length
-            && args[^1].Value is VBArray;
+            && args[^1].Value.Value is VBArray;
         var fixedCount = hasParamsArray && !arrayPassedAsParams ? parameters.Length - 1 : parameters.Length;
         var converted = new object?[parameters.Length];
         for (var i = 0; i < fixedCount; i++)
         {
+            // VB7 M6 phase 3: an `out` parameter carries no input value —
+            // pass its default so reflection has a slot to write into.
             converted[i] = i < args.Count
-                ? ConvertArg(args[i], parameters[i].ParameterType)
+                ? IsOutParameter(parameters[i])
+                    ? DefaultValue(parameters[i].ParameterType)
+                    : ConvertArg(args[i].Value, parameters[i].ParameterType)
                 : parameters[i].DefaultValue;
         }
         if (hasParamsArray && !arrayPassedAsParams)
@@ -572,18 +838,30 @@ public static class DotNetBridge
             var extra = args.Count - fixedCount;
             var array = Array.CreateInstance(elementType, Math.Max(0, extra));
             for (var i = 0; i < extra; i++)
-                array.SetValue(ConvertArg(args[fixedCount + i], elementType), i);
+                array.SetValue(ConvertArg(args[fixedCount + i].Value, elementType), i);
             converted[^1] = array;
         }
         return converted;
     }
 
-    private static object? InvokeMethod(MethodInfo method, object? target, List<Vb6Value> args)
+    // The default value for a by-ref parameter slot: the default of the
+    // element type (0 / false / null), used for `out` parameters.
+    private static object? DefaultValue(Type parameterType)
+    {
+        var elementType = parameterType.IsByRef ? parameterType.GetElementType()! : parameterType;
+        return elementType.IsValueType ? Activator.CreateInstance(elementType) : null;
+    }
+
+    // Invokes a method and returns both its return value and the converted
+    // argument array, so the caller can read back `ref`/`out` values
+    // (reflection writes them into the array in place).
+    private static (object? Result, object?[] Converted) InvokeMethod(
+        MethodInfo method, object? target, List<CallArg> args)
     {
         var converted = ConvertArgs(args, method.GetParameters());
         try
         {
-            return method.Invoke(target, converted);
+            return (method.Invoke(target, converted), converted);
         }
         catch (TargetInvocationException ex) when (ex.InnerException != null)
         {
@@ -597,6 +875,10 @@ public static class DotNetBridge
     // means "cannot convert".
     private static int ConversionCost(Vb6Value v, Type target)
     {
+        // VB7 M6 phase 3: a `ref`/`out` parameter type is `T&`; score
+        // against the element type T.
+        if (target.IsByRef)
+            target = target.GetElementType()!;
         if (v.Value is DotNetObjectProxy proxy)
             return target.IsInstanceOfType(proxy.Target) ? 0
                 : target == typeof(object) ? 1 : 100;

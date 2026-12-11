@@ -300,6 +300,279 @@ public class DotNetBridgeTests : BaseVBTestFixture
         AssertDebugLog(new List<Vb6Value> { new(438) });
     }
 
+    // VB7 M6 phase 3: ref/out parameters. VB6 passes ByRef by default,
+    // so a plain variable (or array element) in a ref/out slot is written
+    // back after the call; an expression in that slot is discarded.
+    [Test]
+    public async Task Call_Int32TryParse_OutParam_WritesBack()
+    {
+        var code = @"
+            Dim x As Integer
+            Dim ok As Boolean
+            ok = DotNet.Call(""System.Int32"", ""TryParse"", ""42"", x)
+            Debug.Print ok
+            Debug.Print x
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(true), new(42) });
+    }
+
+    [Test]
+    public async Task Call_Int32TryParse_False_SetsOutParamToZero()
+    {
+        var code = @"
+            Dim x As Integer
+            x = 7
+            Dim ok As Boolean
+            ok = DotNet.Call(""System.Int32"", ""TryParse"", ""abc"", x)
+            Debug.Print ok
+            Debug.Print x
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(false), new(0) });
+    }
+
+    [Test]
+    public async Task Call_InterlockedExchange_RefParam_PassesAndWritesBack()
+    {
+        // `ref` (unlike `out`): the incoming value is passed in — Exchange
+        // returns the old value and stores the new one in x.
+        var code = @"
+            Dim x As Integer
+            x = 5
+            Dim old As Integer
+            old = DotNet.Call(""System.Threading.Interlocked"", ""Exchange"", x, 99)
+            Debug.Print old
+            Debug.Print x
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(5), new(99) });
+    }
+
+    [Test]
+    public async Task Call_TryParse_ArrayElement_WritesBack()
+    {
+        var code = @"
+            Dim arr(0 To 1) As Integer
+            Dim ok As Boolean
+            ok = DotNet.Call(""System.Int32"", ""TryParse"", ""11"", arr(1))
+            Debug.Print ok
+            Debug.Print arr(1)
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(true), new(11) });
+    }
+
+    [Test]
+    public async Task Call_TryParse_LiteralOutArg_DiscardsUpdatedValue()
+    {
+        // No variable to write back to: the call still succeeds.
+        var code = @"
+            Dim ok As Boolean
+            ok = DotNet.Call(""System.Int32"", ""TryParse"", ""33"", 0)
+            Debug.Print ok
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(true) });
+    }
+
+    [Test]
+    public async Task CallStatement_TryParse_WritesBack()
+    {
+        // The `Call DotNet.Call(...)` statement form also writes back.
+        var code = @"
+            Dim x As Integer
+            Call DotNet.Call(""System.Int32"", ""TryParse"", ""7"", x)
+            Debug.Print x
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(7) });
+    }
+
+    [Test]
+    public async Task Invoke_DictionaryTryGetValue_OutParam_DirectMember()
+    {
+        // `dict.TryGetValue("k", v)` as an expression on the .NET object.
+        var code = @"
+            Dim dict As Object
+            Set dict = DotNet.New(""System.Collections.Generic.Dictionary`2[System.String,System.Int32]"")
+            dict.Add ""answer"", 42
+            Dim v As Integer
+            Dim found As Boolean
+            found = dict.TryGetValue(""answer"", v)
+            Debug.Print found
+            Debug.Print v
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(true), new(42) });
+    }
+
+    [Test]
+    public async Task Invoke_DictionaryTryGetValue_MissingKey_SetsOutParamToZero()
+    {
+        var code = @"
+            Dim dict As Object
+            Set dict = DotNet.New(""System.Collections.Generic.Dictionary`2[System.String,System.Int32]"")
+            Dim v As Integer
+            v = 9
+            Dim found As Boolean
+            found = DotNet.Invoke(dict, ""TryGetValue"", ""nope"", v)
+            Debug.Print found
+            Debug.Print v
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(false), new(0) });
+    }
+
+    // VB7 M6 phase 3: generic methods via DotNet.CallGeneric(type, member,
+    // typeArgs, args...) — typeArgs is a comma-separated list of .NET
+    // type names.
+    [Test]
+    public async Task CallGeneric_EnumerableToArray_ReturnsVbArray()
+    {
+        var code = @"
+            Dim list As Object
+            Set list = DotNet.New(""System.Collections.Generic.List`1[System.String]"")
+            Call DotNet.Invoke(list, ""Add"", ""a"")
+            Call DotNet.Invoke(list, ""Add"", ""b"")
+            Dim arr
+            arr = DotNet.CallGeneric(""System.Linq.Enumerable"", ""ToArray"", ""System.String"", list)
+            Debug.Print UBound(arr)
+            Debug.Print arr(0)
+            Debug.Print arr(1)
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(1), new("a"), new("b") });
+    }
+
+    [Test]
+    public async Task CallGeneric_ArrayEmpty_ReturnsEmptyArray()
+    {
+        var code = @"
+            Dim arr
+            arr = DotNet.CallGeneric(""System.Array"", ""Empty"", ""System.String"")
+            Debug.Print UBound(arr)
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(-1) });
+    }
+
+    [Test]
+    public async Task CallGeneric_JsonDeserialize_ReturnsString()
+    {
+        var code = @"
+            Dim s As String
+            s = DotNet.CallGeneric(""System.Text.Json.JsonSerializer"", ""Deserialize"", ""System.String"", """"""hello"""""")
+            Debug.Print s
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new("hello") });
+    }
+
+    [Test]
+    public async Task CallGeneric_WrongTypeArgCount_MapsToErr438()
+    {
+        // Enumerable.ToArray takes one type argument, not two.
+        var code = @"
+            On Error Resume Next
+            Dim arr
+            arr = DotNet.CallGeneric(""System.Linq.Enumerable"", ""ToArray"", ""System.String,System.Int32"", """")
+            Debug.Print Err.Number
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(438) });
+    }
+
+    [Test]
+    public async Task CallGeneric_DisallowedTypeArg_MapsToErr429()
+    {
+        // The allow-list (System.* only) applies to type arguments too.
+        var code = @"
+            On Error Resume Next
+            Dim arr
+            arr = DotNet.CallGeneric(""System.Linq.Enumerable"", ""ToArray"", ""Avalonia.Controls.Button"", """")
+            Debug.Print Err.Number
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(429) });
+    }
+
+    // VB7 M6 phase 3: DotNet.HttpPost(url, body[, contentType[,
+    // timeoutSeconds]]). The echo server below answers with "echo:" +
+    // the request body, so no external network is involved.
+    [Test]
+    public async Task HttpPost_LocalhostEchoServer_ReturnsEcho()
+    {
+        var (port, served) = StartLocalHttpHandlerServer((body, contentType) => "echo:" + body);
+        var code = $@"
+            Dim reply As String
+            reply = DotNet.HttpPost(""http://127.0.0.1:{port}/echo"", ""hello post"")
+            Debug.Print reply
+        ";
+
+        await Run(code);
+        await served.WaitAsync(TimeSpan.FromSeconds(10));
+
+        AssertDebugLog(new List<Vb6Value> { new("echo:hello post") });
+    }
+
+    [Test]
+    public async Task HttpPost_ContentType_IsSent()
+    {
+        var (port, served) = StartLocalHttpHandlerServer((body, contentType) => contentType);
+        var code = $@"
+            Dim reply As String
+            reply = DotNet.HttpPost(""http://127.0.0.1:{port}/echo"", ""data"", ""application/json"")
+            Debug.Print InStr(reply, ""application/json"") > 0
+        ";
+
+        await Run(code);
+        await served.WaitAsync(TimeSpan.FromSeconds(10));
+
+        AssertDebugLog(new List<Vb6Value> { new(true) });
+    }
+
+    [Test]
+    public async Task HttpPost_ConnectionRefused_MapsToErr440()
+    {
+        var code = @"
+            On Error Resume Next
+            Dim reply As String
+            reply = DotNet.HttpPost(""http://127.0.0.1:1/x"", ""body"")
+            Debug.Print Err.Number
+        ";
+
+        await Run(code);
+
+        AssertDebugLog(new List<Vb6Value> { new(440) });
+    }
+
     // A minimal HTTP/1.1 server on a loopback port: accepts one request and
     // answers it with `body`. No external network is involved.
     private static (int Port, Task Served) StartLocalHttpServer(string body)
@@ -322,6 +595,70 @@ public class DotNetBridgeTests : BaseVBTestFixture
                 await stream.WriteAsync(header, 0, header.Length);
                 await stream.WriteAsync(responseBody, 0, responseBody.Length);
                 await stream.FlushAsync();
+            }
+            finally
+            {
+                listener.Stop();
+            }
+        });
+        return (port, served);
+    }
+
+    // VB7 M6 phase 3: a loopback HTTP server that answers one request with
+    // `respond(requestBody, contentType)`. Reads the full request first
+    // (headers, then Content-Length bytes of body). No external network.
+    private static (int Port, Task Served) StartLocalHttpHandlerServer(
+        Func<string, string, string> respond)
+    {
+        var listener = new TcpListener(IPAddress.Loopback, 0);
+        listener.Start();
+        var port = ((IPEndPoint)listener.LocalEndpoint).Port;
+        var served = Task.Run(async () =>
+        {
+            try
+            {
+                using var client = await listener.AcceptTcpClientAsync();
+                using var stream = client.GetStream();
+                var requestBytes = new List<byte>();
+                var buffer = new byte[4096];
+                int read;
+                while ((read = await stream.ReadAsync(buffer, 0, buffer.Length)) > 0)
+                {
+                    requestBytes.AddRange(buffer.Take(read));
+                    var text = Encoding.ASCII.GetString(requestBytes.ToArray());
+                    var headerEnd = text.IndexOf("\r\n\r\n", StringComparison.Ordinal);
+                    if (headerEnd < 0)
+                        continue;
+                    var headers = text.Substring(0, headerEnd);
+                    var contentLength = 0;
+                    var contentType = "";
+                    foreach (var line in headers.Split(new[] { "\r\n" }, StringSplitOptions.None))
+                    {
+                        if (line.StartsWith("Content-Length:", StringComparison.OrdinalIgnoreCase)
+                            && int.TryParse(line.Substring("Content-Length:".Length).Trim(), out var len))
+                            contentLength = len;
+                        if (line.StartsWith("Content-Type:", StringComparison.OrdinalIgnoreCase))
+                            contentType = line.Substring("Content-Type:".Length).Trim();
+                    }
+                    var bodyStart = headerEnd + 4;
+                    while (requestBytes.Count - bodyStart < contentLength)
+                    {
+                        read = await stream.ReadAsync(buffer, 0, buffer.Length);
+                        if (read <= 0)
+                            break;
+                        requestBytes.AddRange(buffer.Take(read));
+                    }
+                    var bodyLength = Math.Min(contentLength, requestBytes.Count - bodyStart);
+                    var body = Encoding.UTF8.GetString(requestBytes.ToArray(), bodyStart, bodyLength);
+                    var responseBody = Encoding.UTF8.GetBytes(respond(body, contentType));
+                    var header = Encoding.ASCII.GetBytes(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\n" +
+                        $"Content-Length: {responseBody.Length}\r\nConnection: close\r\n\r\n");
+                    await stream.WriteAsync(header, 0, header.Length);
+                    await stream.WriteAsync(responseBody, 0, responseBody.Length);
+                    await stream.FlushAsync();
+                    break;
+                }
             }
             finally
             {
