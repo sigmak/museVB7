@@ -7,7 +7,9 @@
         <AvaloniaUseCompiledBindingsByDefault>true</AvaloniaUseCompiledBindingsByDefault>
         <TrimMode>full</TrimMode>
         <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
-        <NoWarn>$(NoWarn);CS1998</NoWarn>
+        <!-- CS3021: checked-in ANTLR-generated files carry [CLSCompliant(false)];
+             the assembly itself is not CLSCompliant, so the attribute is redundant. -->
+        <NoWarn>$(NoWarn);CS1998;CS3021</NoWarn>
     </PropertyGroup>
 
     <ItemGroup>
@@ -22,9 +24,16 @@
         <PackageReference Include="Antlr4.Runtime.Standard">
             <Version>4.13.1</Version>
         </PackageReference>
-        <PackageReference Include="Antlr4BuildTasks">
-            <Version>12.8.0</Version>
-        </PackageReference>
+        <!-- NOTE (VB7, Windows-only build): Antlr4BuildTasks was removed on purpose.
+             On Windows it silently produced an empty compile list (AntlrToCompileList.txt
+             was 0 bytes) even though VB6Parser.cs / VB6BaseVisitor.cs were generated
+             in obj/, so the build failed with 141x CS0246. The generated parser
+             (ANTLR 4.13.1, from Interpreter/Grammar/VB6.g4) is now checked in under
+             Interpreter/Grammar/Generated/ and compiled as ordinary source files,
+             so no Java / ANTLR jar is needed to build on Windows.
+             If VB6.g4 changes, regenerate with Antlr4BuildTasks on Linux
+             (Java 21 + antlr4-4.13.1-complete.jar in ~/.m2) and copy the 6 VB6*.cs
+             files from obj/<config>/net10.0/ into Generated/. -->
     </ItemGroup>
 
     <ItemGroup>
@@ -32,13 +41,9 @@
         <AvaloniaResource Include="Icons\**\*.gif"/>
     </ItemGroup>
     
+    <!-- VB6.g4 is kept as the grammar reference only; its generated code lives
+         in Interpreter/Grammar/Generated/ (see the note above). -->
     <ItemGroup>
-        <Antlr4 Include="Interpreter\Grammar\VB6.g4">
-            <CustomToolNamespace>AvaloniaVisualBasic.Runtime.Interpreter.Grammar</CustomToolNamespace>
-            <Listener>True</Listener>
-            <Visitor>True</Visitor>
-            <Log>True</Log>
-            <LongMessages />
-        </Antlr4>
+        <None Include="Interpreter\Grammar\VB6.g4" />
     </ItemGroup>
 </Project>
