@@ -1,6 +1,7 @@
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Linq;
 using Avalonia.Controls;
 using AvaloniaVisualBasic.Runtime.BuiltinControls;
 using AvaloniaVisualBasic.Runtime.Interpreter;
@@ -8,6 +9,11 @@ using AvaloniaVisualBasic.Runtime.Interpreter;
 namespace AvaloniaVisualBasic.Runtime.AvaloniaInterop;
 
 // VB7 M3 phase 1: VB6 methods on list controls (ComboBox / ListBox).
+// VB7 M3 phase 3: VB6-style methods on the DataGrid (AddItem /
+// RemoveItem / Clear / Refresh). Avalonia's DataGrid has none of these;
+// they operate on the grid's row list. (Real VB6's DataGrid has no
+// AddItem either — its rows come from the recordset — but unbound grids
+// filled from code need a way to add rows.)
 //
 // The list a .frm file loads is set as ItemsSource, and Avalonia throws
 // InvalidOperationException if you mutate Items while ItemsSource is in
@@ -26,6 +32,37 @@ public static class AvaloniaMethodsInteroperability
         {
             pictureBox.ClearGraphics();
             return Vb6Value.Nothing;
+        }
+
+        // VB7 M3 phase 3: DataGrid row methods. Every AddItem argument
+        // is one cell value (there is no index form — unlike ListBox,
+        // the last argument cannot be told apart from a cell value).
+        if (c is VBDataGrid grid)
+        {
+            if (method.Equals("additem", StringComparison.OrdinalIgnoreCase))
+            {
+                if (args.Count == 0)
+                    throw new ArgumentException("AddItem requires at least one cell value");
+                grid.AddRow(args.Select(a => a.Value?.ToString() ?? ""));
+                return Vb6Value.Nothing;
+            }
+            else if (method.Equals("removeitem", StringComparison.OrdinalIgnoreCase))
+            {
+                if (args.Count == 0)
+                    throw new ArgumentException("RemoveItem requires a row index argument");
+                grid.RemoveRowAt(ToIndex(args[0]));
+                return Vb6Value.Nothing;
+            }
+            else if (method.Equals("clear", StringComparison.OrdinalIgnoreCase))
+            {
+                grid.ClearRows();
+                return Vb6Value.Nothing;
+            }
+            else if (method.Equals("refresh", StringComparison.OrdinalIgnoreCase))
+            {
+                grid.Refresh();
+                return Vb6Value.Nothing;
+            }
         }
 
         if (c is ItemsControl itemsControl)

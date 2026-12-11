@@ -1,6 +1,7 @@
 using System.Collections.Generic;
 using Avalonia.Input;
 using AvaloniaVisualBasic.Runtime.BuiltinTypes;
+using AvaloniaVisualBasic.Runtime.Interpreter;
 
 namespace AvaloniaVisualBasic.Runtime.Components;
 
@@ -145,4 +146,17 @@ public static class VBProperties
     public static PropertyClass<int> TabIndexProperty = new PropertyClass<int>("TabIndex", "Returns/sets the order of an object within its parent form.", PropertyCategory.Behavior);
 
     public static PropertyClass<bool> TabStopProperty = new PropertyClass<bool>("TabStop", "Returns/sets a value indicating whether a user can use the TAB key to give the focus to an object.", PropertyCategory.Behavior, true);
+
+    // VB7 M3 phase 3: DataGrid current-cell properties. Row is -1 when no
+    // row is selected (the grid starts with no selection until rows are
+    // bound or added); Col is 0-based.
+    public static PropertyClass<int> RowProperty = new PropertyClass<int>("Row", "Returns/sets the current row in a DataGrid (0-based; -1 means no row selected).", PropertyCategory.Behavior, -1);
+
+    public static PropertyClass<int> ColProperty = new PropertyClass<int>("Col", "Returns/sets the current column in a DataGrid (0-based).", PropertyCategory.Behavior, 0);
+
+    // VB7 M3 phase 3: DataGrid DataSource. Only VB6 arrays are accepted
+    // from VB code (1-D binds as one column, 2-D as rows x columns);
+    // reading it back returns Null — the array is copied into the grid's
+    // rows, not kept as a live reference.
+    public static PropertyClass<VBArray> DataSourceProperty = new PropertyClass<VBArray>("DataSource", "Returns/sets the array bound to a DataGrid.", PropertyCategory.Misc);
 }
