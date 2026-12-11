@@ -741,6 +741,22 @@ public class VB6BuiltIns
     private static Random rndRandom = new();
     private static double lastRndValue;
 
+    // VB7 M2 phase 3a: re-seed the shared Random used by Rnd(), for the
+    // Randomize statement. A fixed seed reproduces the same sequence.
+    internal static void SeedRandom(int seed)
+    {
+        rndRandom = new Random(seed);
+    }
+
+    // VB7 M2 phase 3a: Randomize with no argument seeds from the system
+    // timer (VB6's Timer: seconds since midnight), mixed with the tick
+    // count so two runs in the same millisecond still differ.
+    internal static void SeedRandomFromTimer()
+    {
+        var timerSeed = (int)DateTime.Now.TimeOfDay.TotalMilliseconds ^ Environment.TickCount;
+        rndRandom = new Random(timerSeed);
+    }
+
     // VB7 M2: sequential file I/O state, set by BasicInterpreter. Null
     // when the interpreter was created without file support (never in
     // practice: BasicInterpreter always sets it).

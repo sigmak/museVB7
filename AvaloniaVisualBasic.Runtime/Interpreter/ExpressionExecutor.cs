@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Linq;
 using System.Threading.Tasks;
 using Antlr4.Runtime.Tree;
 using Avalonia.Controls;
@@ -132,20 +133,73 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         return vb6Value;
     }
 
-    public async Task<List<Vb6Value>> EvaluateCallArgs(VB6Parser.ArgsCallContext? context)
+    public async Task<List<Vb6Value>> EvaluateCallArgs(VB6Parser.ArgsCallContext? context) =>
+        (await EvaluateCallArgsDetailed(context)).Select(a => a.Value).ToList();
+
+    // VB7 M2 phase 3b: evaluate call arguments together with their ByRef
+    // target, when the argument can be passed by reference (a plain
+    // variable, or an array element). Call-site `ByVal` forces a copy;
+    // call-site `ByRef` is the default. Any other expression has no
+    // target and behaves as ByVal, as in VB6. Each argument is evaluated
+    // exactly once.
+    public async Task<List<CallArg>> EvaluateCallArgsDetailed(VB6Parser.ArgsCallContext? context)
     {
-        List<Vb6Value> callArgs = new();
+        var callArgs = new List<CallArg>();
         if (context != null)
         {
-            var args = context.argCall();
-            foreach (var arg in args)
+            foreach (var arg in context.argCall())
             {
-                if (arg.BYREF() != null)
-                    throw new NotImplementedException("ByReference arguments are not supported");
                 if (arg.PARAMARRAY() != null)
                     throw new NotImplementedException("PARAMARRAY arguments are not supported");
 
-                callArgs.Add(await EvaluateValue(arg.valueStmt()));
+                var forceByVal = arg.BYVAL() != null;
+                var valueStmt = arg.valueStmt();
+
+                if (!forceByVal && valueStmt is VB6Parser.VsICSContext vsICS)
+                {
+                    var inStmt = vsICS.implicitCallStmt_InStmt();
+                    if (inStmt.iCS_S_VariableOrProcedureCall() is { } varCall
+                        && varCall.dictionaryCallStmt() == null && varCall.typeHint() == null)
+                    {
+                        var identifier = varCall.ambiguousIdentifier().GetText();
+                        if (interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable)
+                            && env.TryGetVariableLocation(identifier, out var location))
+                        {
+                            callArgs.Add(new CallArg { Value = variable, VariableLocation = location });
+                            continue;
+                        }
+                        // Not a variable (Err, a builtin constant, a
+                        // Property Get, a zero-argument Function): fall
+                        // through to normal evaluation below.
+                    }
+                    else if (inStmt.iCS_S_ProcedureOrArrayCall() is { } procOrArrayCall
+                        && procOrArrayCall.ambiguousIdentifier() != null
+                        && procOrArrayCall.argsCall().Length == 1
+                        && procOrArrayCall.typeHint() == null
+                        && procOrArrayCall.dictionaryCallStmt() == null
+                        && procOrArrayCall.iCS_S_NestedProcedureCall() == null)
+                    {
+                        var identifier = procOrArrayCall.ambiguousIdentifier().GetText();
+                        if (interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable)
+                            && variable.Type.IsArray && variable.Value is VBArray array && array.IsDefined)
+                        {
+                            var indices = AsType<int>(await EvaluateCallArgs(procOrArrayCall.argsCall(0)));
+                            Vb6Value element;
+                            try
+                            {
+                                element = array.GetValue(indices);
+                            }
+                            catch (IndexOutOfRangeException)
+                            {
+                                throw new VBRunTimeException(procOrArrayCall, VBStandardError.SubscriptOutOfRange);
+                            }
+                            callArgs.Add(new CallArg { Value = element, ArrayElement = (array, indices) });
+                            continue;
+                        }
+                    }
+                }
+
+                callArgs.Add(new CallArg { Value = await EvaluateValue(valueStmt) });
             }
         }
 
@@ -199,6 +253,11 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         if (literalContext.literal().NULL() is { })
         {
             return Vb6Value.Null;
+        }
+        if (literalContext.literal().NOTHING() is { })
+        {
+            // VB7 M2 phase 3b: the Nothing literal (used with Set).
+            return Vb6Value.Nothing;
         }
         if (literalContext.literal().DATELITERAL() is { } dateliteral)
         {
@@ -268,6 +327,14 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 // raise "Variable not defined".
                 if (await interpreter.BuiltIns.EvaluateBuiltInFunction(identifier, []) is { } builtIn)
                     return builtIn;
+                // VB7 M2 phase 3b: a bare user-defined Function or
+                // Property Get name is a zero-argument call (`y = Foo`,
+                // `Debug.Print Count`). A Sub name is not a value.
+                if (interpreter.TryGetProcedure(identifier, out var proc) &&
+                    proc.Kind == VBProcedureKind.Function)
+                    return await interpreter.InvokeProcedure(proc, [], this);
+                if (interpreter.PrePass.PropertyGets.TryGetValue(identifier, out var propGet))
+                    return await interpreter.InvokeProcedure(propGet, [], this);
                 throw new VBVariableNotDefinedException(identifier);
             }
 
@@ -316,6 +383,16 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 };
             }
 
+            // VB7 M2 phase 3a: field read on a user-defined type value
+            // (`p.X`). Works for a named variable and for the With object
+            // (`.X` inside `With p`), which arrives here as `variable`.
+            if (variable.Value is VBUserType udt)
+            {
+                if (udt.TryGetField(memberIdentifier, out var fieldValue))
+                    return fieldValue;
+                throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
+            }
+
             if (variable.Type != Vb6Value.ValueType.Control ||
                 variable.Value is not Control control)
                 throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
@@ -347,24 +424,47 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             var name = procOrArrayCall.ambiguousIdentifier().GetText();
             // VB7 M2: a call with empty parentheses (e.g. Date(), Now(), Rnd())
             // has no argsCall context; treat it as a call with no arguments.
-            var args = procOrArrayCall.argsCall().Length == 1
-                ? await EvaluateCallArgs(procOrArrayCall.argsCall(0))
-                : new List<Vb6Value>();
+            // VB7 M2 phase 3b: detailed arguments carry the ByRef target
+            // (caller variable location / array element) for user calls.
+            var detailedArgs = procOrArrayCall.argsCall().Length == 1
+                ? await EvaluateCallArgsDetailed(procOrArrayCall.argsCall(0))
+                : new List<CallArg>();
+            var args = detailedArgs.Select(a => a.Value).ToList();
             if (interpreter.ExecutionContext.TryGetVariable(env, name, out var variable))
             {
-                if (!variable.Type.IsArray || variable.Value is not VBArray array)
+                // An array variable is indexed. Any other variable with
+                // this name does NOT block a procedure call: a Function's
+                // own return variable lives in its callee environment, so
+                // a recursive call such as `Fact(n - 1)` must still
+                // resolve to the Function, not to "Array expected".
+                if (variable.Type.IsArray && variable.Value is VBArray array)
+                {
+                    try
+                    {
+                        return array.GetValue(AsType<int>(args));
+                    }
+                    catch (IndexOutOfRangeException)
+                    {
+                        throw new VBRunTimeException(procOrArrayCall, VBStandardError.SubscriptOutOfRange);
+                    }
+                }
+                if (!interpreter.TryGetProcedure(name, out _) && !interpreter.PrePass.PropertyGets.ContainsKey(name))
                     throw new VBCompileErrorException("Array expected");
-                try
-                {
-                    return array.GetValue(AsType<int>(args));
-                }
-                catch (IndexOutOfRangeException)
-                {
-                    throw new VBRunTimeException(procOrArrayCall, VBStandardError.SubscriptOutOfRange);
-                }
             }
             if (await EvaluateFunction(name, args) is { } builtInResult)
                 return builtInResult;
+
+            // VB7 M2 phase 3b: user-defined Function / Property Get call
+            // (`y = DoubleIt(3)`, `x = Item(2)`). A Sub used as a value is
+            // a VB6 compile error ("Expected function or variable").
+            if (interpreter.TryGetProcedure(name, out var proc))
+            {
+                if (proc.Kind == VBProcedureKind.Sub)
+                    throw new VBCompileErrorException($"Sub '{name}' cannot be used as a value (a Function was expected)");
+                return await interpreter.InvokeProcedure(proc, detailedArgs, this);
+            }
+            if (interpreter.PrePass.PropertyGets.TryGetValue(name, out var propGet))
+                return await interpreter.InvokeProcedure(propGet, detailedArgs, this);
 
             throw new VBSubOrFunctionNotDefinedException(name);
         }
@@ -662,7 +762,130 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
 
     public override Task<object?> VisitVsAssign(VB6Parser.VsAssignContext context) => throw new NotImplementedException("Assign is not implemented");
 
-    public override Task<object?> VisitVsLike(VB6Parser.VsLikeContext context) => throw new NotImplementedException("Like is not implemented");
+    // VB7 M2 phase 3a: VB6 Like pattern matching. `*` matches any run of
+    // characters (including none), `?` any single character, `#` any
+    // single digit, `[charlist]` a listed character or range (`a-z`),
+    // `[!charlist]` any character not listed. Case handling follows the
+    // module's Option Compare mode. Null propagates, like `=`.
+    public override async Task<object?> VisitVsLike(VB6Parser.VsLikeContext context)
+    {
+        var (leftValue, rightValue) = await GetTwoValues(context.valueStmt());
+        if (leftValue.IsNull || rightValue.IsNull)
+            return Vb6Value.Null;
+        var input = leftValue.Value?.ToString() ?? "";
+        var pattern = rightValue.Value?.ToString() ?? "";
+        return new Vb6Value(LikeMatches(input, pattern, interpreter.TextCompare));
+    }
+
+    private static bool LikeMatches(string input, string pattern, bool textCompare)
+    {
+        var memo = new Dictionary<(int, int), bool>();
+        return Match(0, 0);
+
+        bool Match(int si, int pi)
+        {
+            if (memo.TryGetValue((si, pi), out var cached))
+                return cached;
+            bool result;
+            if (pi == pattern.Length)
+                result = si == input.Length;
+            else if (pattern[pi] == '*')
+            {
+                // Collapse a run of '*' (equivalent to one) and try every split.
+                var nextPi = pi;
+                while (nextPi < pattern.Length && pattern[nextPi] == '*')
+                    nextPi++;
+                result = false;
+                for (var k = si; k <= input.Length && !result; k++)
+                    result = Match(k, nextPi);
+            }
+            else if (si == input.Length)
+                result = false;
+            else if (pattern[pi] == '?')
+                result = Match(si + 1, pi + 1);
+            else if (pattern[pi] == '#')
+                result = char.IsDigit(input[si]) && Match(si + 1, pi + 1);
+            else if (pattern[pi] == '[')
+            {
+                if (TryParseCharList(pattern, pi, textCompare, out var length, out var matches))
+                    result = matches(input[si]) && Match(si + 1, pi + length);
+                else
+                    // Unterminated '[': treat it as a literal '['.
+                    result = CharsEqual(input[si], '[', textCompare) && Match(si + 1, pi + 1);
+            }
+            else
+                result = CharsEqual(input[si], pattern[pi], textCompare) && Match(si + 1, pi + 1);
+            memo[(si, pi)] = result;
+            return result;
+        }
+    }
+
+    private static bool CharsEqual(char a, char b, bool textCompare) =>
+        textCompare ? char.ToLowerInvariant(a) == char.ToLowerInvariant(b) : a == b;
+
+    // Parse `[charlist]` / `[!charlist]` at pattern[start]. On success
+    // returns the length of the bracket expression and a predicate for one
+    // input character. A ']' as the first list character is a literal
+    // member; '-' between two characters is a range; anything else is a
+    // literal member. Returns false for an unterminated '['.
+    private static bool TryParseCharList(string pattern, int start, bool textCompare,
+        out int length, out Func<char, bool> matches)
+    {
+        length = 0;
+        matches = _ => false;
+        var i = start + 1;
+        var negated = false;
+        if (i < pattern.Length && pattern[i] == '!')
+        {
+            negated = true;
+            i++;
+        }
+        var items = new List<(char from, char to)>();
+        var first = true;
+        while (i < pattern.Length)
+        {
+            if (pattern[i] == ']' && !first)
+            {
+                length = i - start + 1;
+                var captured = items;
+                matches = c =>
+                {
+                    var inside = false;
+                    foreach (var (from, to) in captured)
+                    {
+                        if (textCompare)
+                        {
+                            if (char.ToLowerInvariant(c) >= char.ToLowerInvariant(from) &&
+                                char.ToLowerInvariant(c) <= char.ToLowerInvariant(to))
+                            {
+                                inside = true;
+                                break;
+                            }
+                        }
+                        else if (c >= from && c <= to)
+                        {
+                            inside = true;
+                            break;
+                        }
+                    }
+                    return negated ? !inside : inside;
+                };
+                return true;
+            }
+            if (i + 2 < pattern.Length && pattern[i + 1] == '-' && pattern[i + 2] != ']')
+            {
+                items.Add((pattern[i], pattern[i + 2]));
+                i += 3;
+            }
+            else
+            {
+                items.Add((pattern[i], pattern[i]));
+                i++;
+            }
+            first = false;
+        }
+        return false;
+    }
 
     public override Task<object?> VisitVsIs(VB6Parser.VsIsContext context) => throw new NotImplementedException("Is is not implemented");
 

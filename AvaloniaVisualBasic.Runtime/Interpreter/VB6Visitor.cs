@@ -133,18 +133,9 @@ public abstract class VB6Visitor<T> : VB6BaseVisitor<T>
                 throw new NotImplementedException("fieldLength as type not implemented");
             if (asTypeClause.type().complexType() != null)
                 throw new NotImplementedException("complex type as type not implemented");
-            if (asTypeClause.type().baseType().STRING() != null)
-                type = Vb6Value.ValueType.String;
-            else if (asTypeClause.type().baseType().INTEGER() != null)
-                type = Vb6Value.ValueType.Integer;
-            else if (asTypeClause.type().baseType().SINGLE() != null)
-                type = Vb6Value.ValueType.Single;
-            else if (asTypeClause.type().baseType().DOUBLE() != null)
-                type = Vb6Value.ValueType.Double;
-            else if (asTypeClause.type().baseType().BOOLEAN() != null)
-                type = Vb6Value.ValueType.Boolean;
-            else
-                throw new NotImplementedException("base type " + asTypeClause.type().baseType().GetChild(0) + " not implemented");
+            // VB7 M2 phase 3b: shared base-type mapping (String, Integer,
+            // Single, Double, Boolean, Date, Long, Byte, Variant).
+            type = PrePass.MapBaseType(asTypeClause.type().baseType());
         }
 
         if (isArray)
