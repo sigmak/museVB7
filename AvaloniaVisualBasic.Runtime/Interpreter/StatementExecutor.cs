@@ -448,11 +448,20 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitECS_ProcedureCall(VB6Parser.ECS_ProcedureCallContext context)
     {
+        // VB7 M2 phase 3b: `Call Foo(...)` — a user procedure is invoked
+        // with bound arguments (previously the arguments were dropped by
+        // ExecuteSub); a builtin called as a statement discards its result.
         var subName = context.ambiguousIdentifier().GetText();
         ThrowIfTypeHint(context.typeHint());
-        var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
-        await interpreter.ExecuteSub(subName, callArgs);
-        return ControlFlow.Nothing;
+        var callArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+        if (interpreter.TryGetProcedure(subName, out var proc))
+        {
+            await interpreter.InvokeProcedure(proc, callArgs, expressionExecutor);
+            return ControlFlow.Nothing;
+        }
+        if (await expressionExecutor.EvaluateFunction(subName, callArgs.Select(a => a.Value).ToList()) is { } builtIn)
+            return ControlFlow.Nothing;
+        throw new VBSubOrFunctionNotDefinedException(subName);
     }
 
     public override Task<ControlFlow> VisitECS_MemberProcedureCall(VB6Parser.ECS_MemberProcedureCallContext context)
@@ -621,8 +630,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         if (context.implicitCallStmt_InStmt().iCS_S_VariableOrProcedureCall() is { } varOrProcCall)
         {
             var identifier = varOrProcCall.GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
+            // VB7 M2 phase 3a: a whole-UDT assignment (`p2 = p1`) copies
+            // the fields instead of aliasing the value.
+            if (value.Value is VBUserType udtValue)
+                value = new Vb6Value(udtValue.Clone());
             if (!interpreter.ExecutionContext.TryUpdateVariable(currentEnv, identifier, value))
+            {
+                // VB7 M2 phase 3b: assigning to a Property Let name
+                // invokes the property procedure with the assigned value
+                // as its argument (`Count = 5`).
+                if (interpreter.PrePass.PropertyLets.TryGetValue(identifier, out var propertyLet))
+                {
+                    await interpreter.InvokeProcedure(propertyLet,
+                        new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor);
+                    return ControlFlow.Nothing;
+                }
                 throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Variable " + identifier + " is not declared");
+            }
 
             return ControlFlow.Nothing;
         }
@@ -678,6 +702,18 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 }
             }
 
+            // VB7 M2 phase 3a: field assignment on a user-defined type
+            // value (`p.X = 3`). The UDT is a reference type, so mutating
+            // its fields updates the variable (and the With object, which
+            // arrives here as `variable`) without a write-back.
+            if (variable.Value is VBUserType udt)
+            {
+                if (!udt.Fields.ContainsKey(memberIdentifier))
+                    throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Type '{udt.Definition.Name}' has no field '{memberIdentifier}'");
+                udt.SetField(memberIdentifier, value);
+                return ControlFlow.Nothing;
+            }
+
             if (variable.Type != Vb6Value.ValueType.Control ||
                 variable.Value is not Control control)
                 throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Variable {identifier} type {variable.Type} doesn't have member {memberIdentifier}");
@@ -704,6 +740,18 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 throw new NotImplementedException();
 
             var identifier = procedureOrArrayCall.ambiguousIdentifier().GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
+            // VB7 M2 phase 3b: an indexed Property Let assignment
+            // (`Item(3) = "x"`) invokes the property procedure with the
+            // index arguments plus the assigned value. (A name that is
+            // also a declared array keeps the existing array behaviour.)
+            if (interpreter.PrePass.PropertyLets.TryGetValue(identifier, out var propertyLet)
+                && (!interpreter.ExecutionContext.TryGetVariable(currentEnv, identifier, out var existingValue) || !existingValue.Type.IsArray))
+            {
+                var letArgs = await expressionExecutor.EvaluateCallArgsDetailed(procedureOrArrayCall.argsCall(0));
+                letArgs.Add(CallArg.FromValue(value));
+                await interpreter.InvokeProcedure(propertyLet, letArgs, expressionExecutor);
+                return ControlFlow.Nothing;
+            }
             var indexes = await expressionExecutor.EvaluateCallArgs(procedureOrArrayCall.argsCall(0));
             var indexesAsInt = AsType<int>(indexes);
 
@@ -866,7 +914,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitRandomizeStmt(VB6Parser.RandomizeStmtContext context)
     {
-        throw new NotImplementedException("Randomize not implemented");
+        // VB7 M2 phase 3a: `Randomize [n]` re-seeds the shared Random used
+        // by Rnd(). With no argument VB6 seeds from the system timer; with
+        // an argument the sequence is deterministic (the same seed
+        // reproduces it). Rnd(negative) reseeding is unchanged.
+        if (context.valueStmt() != null)
+        {
+            var value = await expressionExecutor.EvaluateValue(context.valueStmt());
+            if (TryUnpack(value, out int seed))
+                VB6BuiltIns.SeedRandom(seed);
+            else if (TryUnpack(value, out double seedDouble))
+                VB6BuiltIns.SeedRandom((int)seedDouble);
+            else
+                throw new VBRunTimeException(context, VBStandardError.TypeMismatch, "Randomize requires a number");
+        }
+        else
+            VB6BuiltIns.SeedRandomFromTimer();
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitResetStmt(VB6Parser.ResetStmtContext context)
@@ -1027,6 +1091,34 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitSetStmt(VB6Parser.SetStmtContext context)
     {
+        // VB7 M2 phase 3b: `Set <Property> = <object>` invokes a Property
+        // Set procedure with the assigned value. `Set` on a plain variable
+        // or a member is still not supported: there are no class instances
+        // to assign yet (see the Property limits in BUILD-LOG.md).
+        var value = await expressionExecutor.EvaluateValue(context.valueStmt());
+        if (context.implicitCallStmt_InStmt().iCS_S_VariableOrProcedureCall() is { } varOrProcCall)
+        {
+            var identifier = varOrProcCall.ambiguousIdentifier().GetText();
+            if (interpreter.PrePass.PropertySets.TryGetValue(identifier, out var propertySet))
+            {
+                await interpreter.InvokeProcedure(propertySet,
+                    new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor);
+                return ControlFlow.Nothing;
+            }
+        }
+        else if (context.implicitCallStmt_InStmt().iCS_S_ProcedureOrArrayCall() is { } procedureOrArrayCall)
+        {
+            var identifier = procedureOrArrayCall.ambiguousIdentifier()?.GetText();
+            if (identifier != null && interpreter.PrePass.PropertySets.TryGetValue(identifier, out var indexedPropertySet))
+            {
+                var setArgs = procedureOrArrayCall.argsCall().Length == 1
+                    ? await expressionExecutor.EvaluateCallArgsDetailed(procedureOrArrayCall.argsCall(0))
+                    : new List<CallArg>();
+                setArgs.Add(CallArg.FromValue(value));
+                await interpreter.InvokeProcedure(indexedPropertySet, setArgs, expressionExecutor);
+                return ControlFlow.Nothing;
+            }
+        }
         throw new NotImplementedException("Set not implemented");
     }
 
@@ -1106,6 +1198,16 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             {
                 if (subStmt.typeHint() != null)
                     throw new NotImplementedException("DIM type hints not implemented");
+                // VB7 M2 phase 3b: a variable that already exists in this
+                // environment keeps its location and value. PrePass
+                // allocates module-level variables before any procedure
+                // is registered, so re-allocating here would give the
+                // module level and the procedures (which captured the
+                // PrePass location) two different slots for one variable.
+                // It also matches VB6, where a Dim inside a loop does not
+                // re-create the variable on each iteration.
+                if (interpreter.ExecutionContext.TryGetVariable(currentEnv, subStmt.ambiguousIdentifier().GetText(), out _))
+                    continue;
                 bool isArray = false;
                 List<(int, int)>? dimensions = null;
                 if (subStmt.LPAREN() != null && subStmt.RPAREN() != null) // array
@@ -1114,9 +1216,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                     dimensions = await ExtractDimensions(subStmt.subscripts());
                 }
 
-                var type = ExtractType(subStmt.asTypeClause(), isArray);
-
-                Vb6Value value = dimensions != null ? new Vb6Value(type, dimensions) : new Vb6Value(type);
+                // VB7 M2 phase 3a: `Dim x As <EnumType>` is an Integer and
+                // `Dim x As <UserType>` creates a UDT value (see
+                // PrePass.TryResolveDeclaredType); anything else uses the
+                // existing base-type handling, which still throws for
+                // unknown complex types.
+                Vb6Value value;
+                if (interpreter.PrePass.TryResolveDeclaredType(subStmt.asTypeClause(), isArray, out var declaredType, out var userType))
+                {
+                    value = userType != null
+                        ? new Vb6Value(userType.CreateInstance())
+                        : dimensions != null ? new Vb6Value(declaredType, dimensions) : new Vb6Value(declaredType);
+                }
+                else
+                {
+                    var type = ExtractType(subStmt.asTypeClause(), isArray);
+                    value = dimensions != null ? new Vb6Value(type, dimensions) : new Vb6Value(type);
+                }
                 // VB7 M2: see PrePass — bounds in the Dim make it fixed-size.
                 if (value.Value is VBArray declaredArray)
                     declaredArray.IsFixedSize = dimensions != null;
@@ -1302,10 +1418,21 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitICS_B_ProcedureCall(VB6Parser.ICS_B_ProcedureCallContext context)
     {
+        // VB7 M2 phase 3b: `Foo args` as a statement — previously only
+        // builtins were tried here, so a user Sub called this way did
+        // nothing at all. A user procedure is now invoked with bound
+        // arguments; a builtin called as a statement discards its result;
+        // an unknown name is a compile error, as in VB6.
         var subName = context.certainIdentifier().GetText();
-        List<Vb6Value> callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
-        await expressionExecutor.EvaluateFunction(subName, callArgs);
-        return ControlFlow.Nothing;
+        var callArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+        if (interpreter.TryGetProcedure(subName, out var proc))
+        {
+            await interpreter.InvokeProcedure(proc, callArgs, expressionExecutor);
+            return ControlFlow.Nothing;
+        }
+        if (await expressionExecutor.EvaluateFunction(subName, callArgs.Select(a => a.Value).ToList()) is { } builtIn)
+            return ControlFlow.Nothing;
+        throw new VBSubOrFunctionNotDefinedException(subName);
     }
 
     public override async Task<ControlFlow> VisitImplicitCallStmt_InBlock(VB6Parser.ImplicitCallStmt_InBlockContext context) => await base.VisitImplicitCallStmt_InBlock(context);

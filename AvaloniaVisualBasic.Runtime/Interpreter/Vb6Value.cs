@@ -362,11 +362,18 @@ public class VBArray
 
     public int LowerBound(int dimension = 1)
     {
+        // VB7 M2 phase 3b: bounds of an unallocated array (or of a
+        // dimension that does not exist) are VB6 error 9, like any other
+        // out-of-range access — not a raw .NET exception.
+        if (!IsDefined || dimension < 1 || dimension > bounds.Count)
+            throw new VBErrorRaisedException(9, "Subscript out of range");
         return bounds[dimension - 1].lbound;
     }
 
     public int UpperBound(int dimension = 1)
     {
+        if (!IsDefined || dimension < 1 || dimension > bounds.Count)
+            throw new VBErrorRaisedException(9, "Subscript out of range");
         return bounds[dimension - 1].ubound;
     }
 
