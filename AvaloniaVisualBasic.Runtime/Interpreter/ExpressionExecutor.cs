@@ -37,6 +37,19 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         return false;
     }
 
+    // VB7 M4 phase 1: the .NET bridge object. Like `Err`, `DotNet` is not
+    // a declared variable: it is backed by the DotNetBridgeProxy singleton.
+    private bool TryGetDotNetValue(string identifier, out Vb6Value value)
+    {
+        if (string.Equals(identifier, "DotNet", StringComparison.OrdinalIgnoreCase))
+        {
+            value = new Vb6Value(DotNetBridgeProxy.Instance);
+            return true;
+        }
+        value = default;
+        return false;
+    }
+
     public ExpressionExecutor(BasicInterpreter interpreter,
         ExecutionEnvironment env)
     {
@@ -237,7 +250,11 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
     {
         if (literalContext.literal().STRINGLITERAL() is { } stringliteral)
         {
-            var str = stringliteral.GetText().Substring(1, stringliteral.GetText().Length - 2);
+            var raw = stringliteral.GetText();
+            // VB7 M4 phase 1: a doubled quote inside a string literal is
+            // one literal quote (`"a""b"` is a"b). The lexer already
+            // accepts `""` escapes; the value must unescape them.
+            var str = raw.Substring(1, raw.Length - 2).Replace("\"\"", "\"");
             Vb6Value val = new Vb6Value(str);
             return val;
         }
@@ -305,6 +322,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         var identifier = await ExtractIdentifier(context.iCS_S_VariableOrProcedureCall()) ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
         if (TryGetErrValue(identifier, out var errValue))
             return errValue;
+        if (TryGetDotNetValue(identifier, out var dotNetValue))
+            return dotNetValue;
         if (!interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable))
             throw new VBVariableNotDefinedException(identifier);
         return variable;
@@ -315,6 +334,8 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         var identifier = await ExtractIdentifier(context);
         if (TryGetErrValue(identifier, out var errValue))
             return errValue;
+        if (TryGetDotNetValue(identifier, out var dotNetValue))
+            return dotNetValue;
         if (interpreter.ExecutionContext.TryGetVariable(env, identifier, out var var))
             return var;
         throw new VBVariableNotDefinedException(identifier);
@@ -332,6 +353,9 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
 
             if (TryGetErrValue(identifier, out var errValue))
                 return errValue;
+
+            if (TryGetDotNetValue(identifier, out var dotNetValue))
+                return dotNetValue;
 
             if (!interpreter.ExecutionContext.TryGetVariable(env, identifier, out var variable))
             {
@@ -418,6 +442,23 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
                 memberArgs = memberProcCall.argsCall().Length == 1
                     ? await EvaluateCallArgs(memberProcCall.argsCall(0))
                     : new List<Vb6Value>();
+            }
+
+            // VB7 M4 phase 1: calls on the `DotNet` bridge object
+            // (`DotNet.Call(...)`, `DotNet.New(...)`, `DotNet.Invoke(...)`,
+            // `DotNet.JsonSerialize(...)`, `DotNet.HttpGet(...)`).
+            if (variable.Value is DotNetBridgeProxy bridgeProxy)
+                return bridgeProxy.CallWithResult(memberIdentifier, memberArgs ?? new List<Vb6Value>());
+
+            // VB7 M4 phase 1: member read on a .NET object created by the
+            // bridge (`list.Count`, `list.ToString()`, `list.Add("x")` as
+            // an expression). No parentheses = property get (falling back
+            // to a parameterless method); with arguments = method call.
+            if (variable.Value is DotNetObjectProxy objectProxy)
+            {
+                if (memberArgs == null)
+                    return DotNetBridge.GetMember(objectProxy.Target, memberIdentifier);
+                return objectProxy.InvokeWithResult(memberIdentifier, memberArgs);
             }
 
             // VB7 M2: Err.Number / Err.Description / Err.Source.

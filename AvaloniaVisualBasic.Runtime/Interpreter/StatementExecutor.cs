@@ -470,9 +470,39 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         throw new VBSubOrFunctionNotDefinedException(subName);
     }
 
-    public override Task<ControlFlow> VisitECS_MemberProcedureCall(VB6Parser.ECS_MemberProcedureCallContext context)
+    public override async Task<ControlFlow> VisitECS_MemberProcedureCall(VB6Parser.ECS_MemberProcedureCallContext context)
     {
-        throw new NotImplementedException("VisitECS_MemberProcedureCall not implemented");
+        // VB7 M4 phase 1: `Call obj.Method(...)` — the explicit-Call form
+        // of a member procedure call. Mirrors
+        // VisitICS_B_MemberProcedureCall (the implicit form, `obj.Method
+        // args`); previously unimplemented, which blocked `Call
+        // DotNet.Invoke(...)` and `Call DotNet.Call(...)` as statements.
+        Vb6Value value;
+        if (context.implicitCallStmt_InStmt() is { } baseCall)
+            value = await expressionExecutor.EvaluateValue(baseCall);
+        else if (withStack.Count > 0)
+            value = withStack[^1];
+        else
+            throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                "Method call with no object (no With block is active)");
+        var identifier = context.ambiguousIdentifier().GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Empty method identifier");
+        if (value.Type == Vb6Value.ValueType.Control && value.Value is VBPictureBox pictureBox
+            && await VBGraphics.TryExecuteStatement(pictureBox, identifier, context.argsCall(), expressionExecutor, context))
+            return default;
+        var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
+
+        if (value.Type == Vb6Value.ValueType.CSharpProxyObject)
+        {
+            ((ICSharpProxy)value.Value!).Call(identifier, callArgs);
+        }
+        else if (value.Type == Vb6Value.ValueType.Control)
+        {
+            ((Control)value.Value!).Call(identifier, callArgs);
+        }
+        else
+            throw new VBRunTimeException(context, $"Unknown method {identifier} on {value}");
+
+        return default;
     }
 
     public override async Task<ControlFlow> VisitExplicitCallStmt(VB6Parser.ExplicitCallStmtContext context) => await base.VisitExplicitCallStmt(context);
@@ -733,6 +763,17 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 if (!udt.Fields.ContainsKey(memberIdentifier))
                     throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Type '{udt.Definition.Name}' has no field '{memberIdentifier}'");
                 udt.SetField(memberIdentifier, value);
+                return ControlFlow.Nothing;
+            }
+
+            // VB7 M4 phase 1: property assignment on a .NET object created
+            // by the bridge (`list.Capacity = 10`). Indexed property set
+            // is not supported in v0.1.
+            if (variable.Value is DotNetObjectProxy objectProxy)
+            {
+                if (memberArgs != null)
+                    throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Variable {identifier} type {variable.Type} doesn't have indexed member {memberIdentifier}");
+                objectProxy.SetProperty(memberIdentifier, value);
                 return ControlFlow.Nothing;
             }
 
@@ -1147,6 +1188,13 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                     new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor);
                 return ControlFlow.Nothing;
             }
+            // VB7 M4 phase 1: `Set x = <object>` on a plain variable
+            // assigns the object value (e.g. `Set list =
+            // DotNet.New(...)`). Property Set still takes precedence
+            // above; an undeclared name still falls through to the
+            // NotImplementedException below.
+            if (interpreter.ExecutionContext.TryUpdateVariable(currentEnv, identifier, value))
+                return ControlFlow.Nothing;
         }
         else if (context.implicitCallStmt_InStmt().iCS_S_ProcedureOrArrayCall() is { } procedureOrArrayCall)
         {

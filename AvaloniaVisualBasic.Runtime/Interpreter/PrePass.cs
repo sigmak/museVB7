@@ -505,6 +505,10 @@ public class PrePass : VB6BaseVisitor<object?>
             return Vb6Value.ValueType.Integer;
         if (baseType.VARIANT() != null)
             return Vb6Value.ValueType.EmptyVariant;
+        // VB7 M4 phase 1: `Dim x As Object` holds a .NET object from the
+        // bridge (or any CSharpProxyObject); it starts as Nothing (null).
+        if (baseType.OBJECT() != null)
+            return Vb6Value.ValueType.CSharpProxyObject;
         throw new NotImplementedException("base type " + baseType.GetChild(0) + " not implemented");
     }
 

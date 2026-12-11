@@ -1,0 +1,924 @@
+// VB7 M4 phase 1: the .NET bridge — VB6 code uses .NET through the
+// `DotNet` builtin object (plan §5). No new VB6 keywords; the bridge is
+// exposed exactly like the `Err` object: the identifier `DotNet` resolves
+// to a DotNetBridgeProxy, and its members are Call / New / Invoke /
+// JsonSerialize / JsonDeserialize / HttpGet.
+//
+//   text = DotNet.Call("System.IO.File", "ReadAllText", "C:\temp\hello.txt")
+//   Set list = DotNet.New("System.Collections.Generic.List`1[System.String]")
+//   Call DotNet.Invoke(list, "Add", "hello")
+//   json = DotNet.JsonSerialize(list)
+//   body = DotNet.HttpGet("https://example.com/api/hello")
+//
+// Rules (plan §5.1/§5.3):
+//  - Value conversion lives only here (Vb6Value <-> .NET): String<->string,
+//    Long(Integer)<->long/int, Double<->double, array<->Array, Nothing<->null.
+//  - Every .NET exception is converted here to a VBErrorRaisedException
+//    (VB6 Err.Number / Err.Description); no raw .NET exception reaches VB
+//    code. The On Error machinery (M2 phase 2) then handles it like any
+//    other runtime error.
+//  - Allow-list v0.1: only types under `System.*` (which covers the plan's
+//    System.*, System.IO.*, System.Text.Json.* and System.Net.Http.*).
+//    No arbitrary assembly loading; that is v0.2 (vb7.json References).
+//  - Reflection lookups are cached in dictionaries (type cache, per-type
+//    member cache).
+//
+// Deliberate v0.1 limits (see also BUILD-LOG.md):
+//  - Overload selection scores by argument count and conversion cost; it
+//    does not resolve `ref`/`out` parameters, generic methods, or
+//    ambiguous overloads (those raise error 450).
+//  - Generic types must be named in .NET syntax, e.g.
+//    "System.Collections.Generic.List`1[System.String]".
+//  - `DotNet.Call` also answers a static *property* get with no arguments
+//    (so `DotNet.Call("System.Environment", "TickCount")` — the Declare
+//    replacement for GetTickCount — works); there is no static property
+//    setter in v0.1.
+//  - HttpGet is synchronous (a blocking wrapper around HttpClient).
+//  - A .NET `long` return value becomes a VB6 Integer when it fits in
+//    Int32, otherwise a Double (this interpreter stores VB6 Long as
+//    32-bit, as in M2).
+//  - Reflection-heavy code may not survive Standalone AOT trimming;
+//    AOT is optional (see M1 notes) and the bridge is verified on the
+//    non-AOT test/build path.
+
+using System;
+using System.Collections;
+using System.Collections.Generic;
+using System.IO;
+using System.Linq;
+using System.Net.Http;
+using System.Reflection;
+using System.Text.Json;
+using System.Threading.Tasks;
+
+namespace AvaloniaVisualBasic.Runtime.Interpreter;
+
+// The object behind the `DotNet` identifier in VB6 code. It is exposed to
+// the interpreter as a CSharpProxyObject value, like `Err` (VBErrObject),
+// so `DotNet.Call(...)` works through the existing member-call paths in
+// ExpressionExecutor (value) and StatementExecutor (`Call` statement).
+// ICSharpProxy.Call is void, so statement-form calls discard the result;
+// expression-form calls go through CallWithResult instead.
+public class DotNetBridgeProxy : ICSharpProxy
+{
+    public static readonly DotNetBridgeProxy Instance = new();
+
+    private DotNetBridgeProxy() { }
+
+    public void Call(string method, List<Vb6Value> args)
+    {
+        // Discard the result: this is the `Call DotNet.X(...)` statement form.
+        CallWithResult(method, args);
+    }
+
+    public Vb6Value CallWithResult(string method, List<Vb6Value> args) =>
+        DotNetBridge.Dispatch(method, args);
+}
+
+// A .NET object created by `DotNet.New` (or returned by a bridge call),
+// held in a VB6 variable (`Dim list As Object` / `Set list = ...`).
+// Member calls on the variable go through the existing CSharpProxyObject
+// paths: `list.Add "x"` as a statement (ICSharpProxy.Call), `list.Count`
+// as an expression (property get), `list.Add("x")` as an expression
+// (method call returning a value).
+public class DotNetObjectProxy : ICSharpProxy
+{
+    public object Target { get; }
+
+    public DotNetObjectProxy(object target)
+    {
+        Target = target;
+    }
+
+    public void Call(string method, List<Vb6Value> args)
+    {
+        // Discard the result: statement form.
+        DotNetBridge.InvokeOn(Target, method, args);
+    }
+
+    public Vb6Value InvokeWithResult(string method, List<Vb6Value> args) =>
+        DotNetBridge.InvokeOn(Target, method, args);
+
+    public Vb6Value GetProperty(string name) => DotNetBridge.GetPropertyOn(Target, name);
+
+    public void SetProperty(string name, Vb6Value value) =>
+        DotNetBridge.SetPropertyOn(Target, name, value);
+}
+
+public static class DotNetBridge
+{
+    // ---- Reflection caches ----
+
+    private static readonly Dictionary<string, Type?> TypeCache = new(StringComparer.Ordinal);
+    private static readonly Dictionary<(Type, string), MethodInfo[]> StaticMethodCache = new();
+    private static readonly Dictionary<(Type, string), MethodInfo[]> InstanceMethodCache = new();
+    private static readonly Dictionary<(Type, string), ConstructorInfo[]> ConstructorCache = new();
+
+    // ---- Entry points (called from the proxies) ----
+
+    internal static Vb6Value Dispatch(string method, List<Vb6Value> args)
+    {
+        try
+        {
+            return method.ToLowerInvariant() switch
+            {
+                "call" => Call(args),
+                "new" => New(args),
+                "invoke" => Invoke(args),
+                "jsonserialize" => JsonSerialize(args),
+                "jsondeserialize" => JsonDeserialize(args),
+                "httpget" => HttpGet(args),
+                _ => throw new VBErrorRaisedException(461,
+                    $"Method or data member not found (DotNet.{method})", "DotNet"),
+            };
+        }
+        catch (VBErrorRaisedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw MapError(ex);
+        }
+    }
+
+    // DotNet.Call("System.IO.File", "ReadAllText", path)
+    // args: type name, member name, method arguments...
+    private static Vb6Value Call(List<Vb6Value> args)
+    {
+        if (args.Count < 2)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.Call needs a type name and a member name)", "DotNet");
+        var type = ResolveType(RequireString(args[0], "DotNet.Call type name"));
+        var memberName = RequireString(args[1], "DotNet.Call member name");
+        var callArgs = args.Skip(2).ToList();
+
+        var method = SelectMethod(StaticMethods(type, memberName), callArgs);
+        if (method != null)
+            return FromDotNet(InvokeMethod(method, null, callArgs));
+
+        // No static method matched: a static property get with no arguments
+        // (e.g. System.Environment.TickCount — the Declare replacement).
+        if (callArgs.Count == 0)
+        {
+            var property = type.GetProperty(memberName,
+                BindingFlags.Public | BindingFlags.Static | BindingFlags.IgnoreCase);
+            if (property?.GetMethod != null)
+                return FromDotNet(property.GetValue(null));
+        }
+        throw new VBErrorRaisedException(438,
+            $"Object doesn't support this property or method ({type.FullName}.{memberName})", "DotNet");
+    }
+
+    // DotNet.New("System.Collections.Generic.List`1[System.String]", ctor args...)
+    private static Vb6Value New(List<Vb6Value> args)
+    {
+        if (args.Count < 1)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.New needs a type name)", "DotNet");
+        var type = ResolveType(RequireString(args[0], "DotNet.New type name"));
+        if (type.IsAbstract || type.IsInterface)
+            throw new VBErrorRaisedException(429,
+                $"Object can't be created ({type.FullName} is abstract or an interface)", "DotNet");
+        var ctorArgs = args.Skip(1).ToList();
+        var ctor = SelectConstructor(type, ctorArgs)
+            ?? throw new VBErrorRaisedException(450,
+                $"Wrong number of arguments or invalid property assignment (no constructor of {type.FullName} takes {ctorArgs.Count} argument(s))", "DotNet");
+        var converted = ConvertArgs(ctorArgs, ctor.GetParameters());
+        try
+        {
+            return FromDotNet(ctor.Invoke(converted));
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException != null)
+        {
+            throw MapError(ex.InnerException);
+        }
+    }
+
+    // DotNet.Invoke(obj, "Add", "hello") — args: object, member name, args...
+    private static Vb6Value Invoke(List<Vb6Value> args)
+    {
+        if (args.Count < 2)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.Invoke needs an object and a member name)", "DotNet");
+        var target = RequireObject(args[0], "DotNet.Invoke object");
+        var memberName = RequireString(args[1], "DotNet.Invoke member name");
+        return InvokeOn(target, memberName, args.Skip(2).ToList());
+    }
+
+    internal static Vb6Value InvokeOn(object target, string memberName, List<Vb6Value> args)
+    {
+        try
+        {
+            var type = target.GetType();
+            var method = SelectMethod(InstanceMethods(type, memberName), args);
+            if (method != null)
+                return FromDotNet(InvokeMethod(method, target, args));
+
+            // No method matched: a property get with no arguments.
+            if (args.Count == 0)
+                return GetPropertyOn(target, memberName);
+
+            throw new VBErrorRaisedException(438,
+                $"Object doesn't support this property or method ({type.FullName}.{memberName})", "DotNet");
+        }
+        catch (VBErrorRaisedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw MapError(ex);
+        }
+    }
+
+    // Member read with no parentheses (`list.Count`): a property get,
+    // falling back to a parameterless method call (`list.ToString`).
+    internal static Vb6Value GetMember(object target, string name)
+    {
+        try
+        {
+            return GetPropertyOn(target, name);
+        }
+        catch (VBErrorRaisedException ex) when (ex.Number == 438)
+        {
+            return InvokeOn(target, name, new List<Vb6Value>());
+        }
+    }
+
+    internal static Vb6Value GetPropertyOn(object target, string name)
+    {
+        try
+        {
+            var property = target.GetType().GetProperty(name,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+                ?? throw new VBErrorRaisedException(438,
+                    $"Object doesn't support this property or method ({target.GetType().FullName}.{name})", "DotNet");
+            if (property.GetMethod == null)
+                throw new VBErrorRaisedException(438,
+                    $"Object doesn't support this property or method ({target.GetType().FullName}.{name} is write-only)", "DotNet");
+            return FromDotNet(property.GetValue(target));
+        }
+        catch (VBErrorRaisedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw MapError(ex);
+        }
+    }
+
+    internal static void SetPropertyOn(object target, string name, Vb6Value value)
+    {
+        try
+        {
+            var property = target.GetType().GetProperty(name,
+                BindingFlags.Public | BindingFlags.Instance | BindingFlags.IgnoreCase)
+                ?? throw new VBErrorRaisedException(438,
+                    $"Object doesn't support this property or method ({target.GetType().FullName}.{name})", "DotNet");
+            if (property.SetMethod == null)
+                throw new VBErrorRaisedException(438,
+                    $"Object doesn't support this property or method ({target.GetType().FullName}.{name} is read-only)", "DotNet");
+            property.SetValue(target, ConvertArg(value, property.PropertyType));
+        }
+        catch (VBErrorRaisedException)
+        {
+            throw;
+        }
+        catch (Exception ex)
+        {
+            throw MapError(ex);
+        }
+    }
+
+    // DotNet.JsonSerialize(value)
+    private static Vb6Value JsonSerialize(List<Vb6Value> args)
+    {
+        if (args.Count != 1)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.JsonSerialize needs one value)", "DotNet");
+        var obj = ToDotNet(args[0]);
+        return new Vb6Value(JsonSerializer.Serialize(obj));
+    }
+
+    // DotNet.JsonDeserialize(json, "System.Collections.Generic.List`1[System.String]")
+    private static Vb6Value JsonDeserialize(List<Vb6Value> args)
+    {
+        if (args.Count != 2)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.JsonDeserialize needs JSON text and a type name)", "DotNet");
+        var json = RequireString(args[0], "DotNet.JsonDeserialize JSON text");
+        var type = ResolveType(RequireString(args[1], "DotNet.JsonDeserialize type name"));
+        var obj = JsonSerializer.Deserialize(json, type);
+        // A JSON array deserializes to a .NET collection (e.g.
+        // List<string>); VB6 code expects a VB6 array for it, so convert
+        // enumerables here. (FromDotNet keeps collections as objects.)
+        if (obj is IEnumerable enumerable and not string)
+            return DotNetEnumerableToVb(enumerable);
+        return FromDotNet(obj);
+    }
+
+    // DotNet.HttpGet(url[, timeoutSeconds]) — synchronous wrapper.
+    private static Vb6Value HttpGet(List<Vb6Value> args)
+    {
+        if (args.Count is < 1 or > 2)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments (DotNet.HttpGet needs a URL)", "DotNet");
+        var url = RequireString(args[0], "DotNet.HttpGet URL");
+        var timeoutSeconds = args.Count == 2 ? Convert.ToInt32(ToDouble(args[1])) : 30;
+        if (timeoutSeconds <= 0)
+            throw new VBErrorRaisedException(5, "Invalid procedure call or argument (HttpGet timeout must be positive)", "DotNet");
+        using var client = new HttpClient { Timeout = TimeSpan.FromSeconds(timeoutSeconds) };
+        try
+        {
+            var body = client.GetStringAsync(url).GetAwaiter().GetResult();
+            return new Vb6Value(body);
+        }
+        catch (TaskCanceledException)
+        {
+            // HttpClient surfaces a timeout as a (Task)CanceledException.
+            throw new VBErrorRaisedException(440,
+                $"Automation error (DotNet.HttpGet timed out after {timeoutSeconds}s: {url})", "DotNet");
+        }
+        catch (HttpRequestException ex)
+        {
+            throw new VBErrorRaisedException(440,
+                $"Automation error (DotNet.HttpGet failed: {ex.Message})", "DotNet");
+        }
+    }
+
+    // ---- Type resolution + allow-list ----
+
+    internal static Type ResolveType(string typeName)
+    {
+        if (string.IsNullOrWhiteSpace(typeName))
+            throw new VBErrorRaisedException(429, "Object can't be created (empty type name)", "DotNet");
+        if (!TypeCache.TryGetValue(typeName, out var type))
+        {
+            type = Type.GetType(typeName);
+            if (type == null)
+            {
+                // Type.GetType only probes mscorlib and the calling
+                // assembly; BCL types such as System.IO.File live in other
+                // System.* assemblies, so scan the loaded assemblies.
+                foreach (var assembly in AppDomain.CurrentDomain.GetAssemblies())
+                {
+                    type = assembly.GetType(typeName);
+                    if (type != null)
+                        break;
+                }
+            }
+            TypeCache[typeName] = type;
+        }
+        if (type == null)
+            throw new VBErrorRaisedException(429,
+                $"Object can't be created (type not found: {typeName})", "DotNet");
+        CheckAllowed(type);
+        return type;
+    }
+
+    // v0.1 allow-list: only `System.*` types (plan §5.2 covers System.*,
+    // System.IO.*, System.Text.Json.* and System.Net.Http.*). The check
+    // walks generic arguments too, so List`1[Some.Other.Type] is rejected.
+    private static void CheckAllowed(Type type)
+    {
+        if (type.IsGenericType)
+        {
+            foreach (var arg in type.GetGenericArguments())
+                CheckAllowed(arg);
+        }
+        if (type.IsArray)
+        {
+            CheckAllowed(type.GetElementType()!);
+            return;
+        }
+        var ns = type.Namespace ?? "";
+        if (!ns.StartsWith("System.", StringComparison.Ordinal) && ns != "System")
+            throw new VBErrorRaisedException(429,
+                $"Object can't be created (type {type.FullName} is outside the v0.1 allow-list: only System.* types)", "DotNet");
+    }
+
+    // ---- Overload selection ----
+
+    private static MethodInfo[] StaticMethods(Type type, string name)
+    {
+        var key = (type, name.ToLowerInvariant());
+        if (!StaticMethodCache.TryGetValue(key, out var methods))
+        {
+            methods = type.GetMethods(BindingFlags.Public | BindingFlags.Static)
+                .Where(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && !m.IsGenericMethodDefinition)
+                .ToArray();
+            StaticMethodCache[key] = methods;
+        }
+        return methods;
+    }
+
+    private static MethodInfo[] InstanceMethods(Type type, string name)
+    {
+        var key = (type, name.ToLowerInvariant());
+        if (!InstanceMethodCache.TryGetValue(key, out var methods))
+        {
+            methods = type.GetMethods(BindingFlags.Public | BindingFlags.Instance)
+                .Where(m => string.Equals(m.Name, name, StringComparison.OrdinalIgnoreCase)
+                    && !m.IsGenericMethodDefinition)
+                .ToArray();
+            InstanceMethodCache[key] = methods;
+        }
+        return methods;
+    }
+
+    // Picks the best overload by argument count, then by conversion cost
+    // (exact type match beats numeric widening beats object). Ties on
+    // conversion cost are broken the way C# does: a normal-form overload
+    // beats an expanded `params` form, and fewer parameters beat more.
+    // A genuine tie (identical cost and shape) raises error 450.
+    private static MethodInfo? SelectMethod(MethodInfo[] candidates, List<Vb6Value> args)
+    {
+        MethodInfo? best = null;
+        var bestCost = int.MaxValue;
+        var bestTiebreak = int.MaxValue;
+        var tied = false;
+        foreach (var method in candidates)
+        {
+            if (!TryScore(method.GetParameters(), args, out var cost, out var tiebreak))
+                continue;
+            if (cost < bestCost || (cost == bestCost && tiebreak < bestTiebreak))
+            {
+                best = method;
+                bestCost = cost;
+                bestTiebreak = tiebreak;
+                tied = false;
+            }
+            else if (cost == bestCost && tiebreak == bestTiebreak)
+            {
+                tied = true;
+            }
+        }
+        if (tied)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments or invalid property assignment (ambiguous method overload)", "DotNet");
+        return best;
+    }
+
+    private static ConstructorInfo? SelectConstructor(Type type, List<Vb6Value> args)
+    {
+        var key = (type, ".ctor");
+        if (!ConstructorCache.TryGetValue(key, out var ctors))
+        {
+            ctors = type.GetConstructors(BindingFlags.Public | BindingFlags.Instance);
+            ConstructorCache[key] = ctors;
+        }
+        ConstructorInfo? best = null;
+        var bestCost = int.MaxValue;
+        var bestTiebreak = int.MaxValue;
+        var tied = false;
+        foreach (var ctor in ctors)
+        {
+            if (!TryScore(ctor.GetParameters(), args, out var cost, out var tiebreak))
+                continue;
+            if (cost < bestCost || (cost == bestCost && tiebreak < bestTiebreak))
+            {
+                best = ctor;
+                bestCost = cost;
+                bestTiebreak = tiebreak;
+                tied = false;
+            }
+            else if (cost == bestCost && tiebreak == bestTiebreak)
+            {
+                tied = true;
+            }
+        }
+        if (tied)
+            throw new VBErrorRaisedException(450,
+                "Wrong number of arguments or invalid property assignment (ambiguous constructor overload)", "DotNet");
+        return best;
+    }
+
+    // Scores a parameter list against the call arguments. Handles a
+    // trailing `params T[]` (extra arguments score against T) and trailing
+    // optional parameters (a short call fills them with defaults). Returns
+    // false when the arguments cannot be converted at all. `ref`/`out`
+    // parameters are not supported in v0.1.
+    private static bool TryScore(ParameterInfo[] parameters, List<Vb6Value> args, out int cost, out int tiebreak)
+    {
+        cost = 0;
+        // Tie-break: an expanded `params` form loses to a normal form,
+        // and fewer parameters lose to more.
+        tiebreak = 0;
+        var hasParamsArray = parameters.Length > 0
+            && parameters[^1].GetCustomAttribute<ParamArrayAttribute>() != null;
+        // Passing one VB6 array as the whole `params T[]` argument (as C#
+        // allows) scores against the array type itself, not element-wise.
+        var arrayPassedAsParams = hasParamsArray
+            && args.Count == parameters.Length
+            && args[^1].Value is VBArray;
+        var fixedCount = hasParamsArray && !arrayPassedAsParams ? parameters.Length - 1 : parameters.Length;
+        if (parameters.Any(p => p.IsOut || (p.ParameterType.IsByRef && !p.IsIn)))
+            return false;
+        if (args.Count < fixedCount)
+        {
+            // A short call is allowed only when every missing parameter
+            // has a default value.
+            for (var i = args.Count; i < fixedCount; i++)
+            {
+                if (!parameters[i].HasDefaultValue)
+                    return false;
+            }
+        }
+        else if (!hasParamsArray && args.Count > parameters.Length)
+        {
+            return false;
+        }
+        for (var i = 0; i < args.Count; i++)
+        {
+            Type target;
+            if (i < fixedCount)
+                target = parameters[i].ParameterType;
+            else if (hasParamsArray && !arrayPassedAsParams)
+                target = parameters[^1].ParameterType.GetElementType()!;
+            else
+                target = parameters[i].ParameterType;
+            var argCost = ConversionCost(args[i], target);
+            if (argCost >= 100)
+                return false;
+            cost += argCost;
+        }
+        if (hasParamsArray && !arrayPassedAsParams)
+            tiebreak += 100;
+        tiebreak += parameters.Length;
+        return true;
+    }
+
+    private static object?[] ConvertArgs(List<Vb6Value> args, ParameterInfo[] parameters)
+    {
+        var hasParamsArray = parameters.Length > 0
+            && parameters[^1].GetCustomAttribute<ParamArrayAttribute>() != null;
+        var arrayPassedAsParams = hasParamsArray
+            && args.Count == parameters.Length
+            && args[^1].Value is VBArray;
+        var fixedCount = hasParamsArray && !arrayPassedAsParams ? parameters.Length - 1 : parameters.Length;
+        var converted = new object?[parameters.Length];
+        for (var i = 0; i < fixedCount; i++)
+        {
+            converted[i] = i < args.Count
+                ? ConvertArg(args[i], parameters[i].ParameterType)
+                : parameters[i].DefaultValue;
+        }
+        if (hasParamsArray && !arrayPassedAsParams)
+        {
+            var elementType = parameters[^1].ParameterType.GetElementType()!;
+            var extra = args.Count - fixedCount;
+            var array = Array.CreateInstance(elementType, Math.Max(0, extra));
+            for (var i = 0; i < extra; i++)
+                array.SetValue(ConvertArg(args[fixedCount + i], elementType), i);
+            converted[^1] = array;
+        }
+        return converted;
+    }
+
+    private static object? InvokeMethod(MethodInfo method, object? target, List<Vb6Value> args)
+    {
+        var converted = ConvertArgs(args, method.GetParameters());
+        try
+        {
+            return method.Invoke(target, converted);
+        }
+        catch (TargetInvocationException ex) when (ex.InnerException != null)
+        {
+            throw MapError(ex.InnerException);
+        }
+    }
+
+    // ---- Value conversion (the single conversion point, plan §5.1) ----
+
+    // Cost of converting a VB6 value to a .NET parameter type; >= 100
+    // means "cannot convert".
+    private static int ConversionCost(Vb6Value v, Type target)
+    {
+        if (v.Value is DotNetObjectProxy proxy)
+            return target.IsInstanceOfType(proxy.Target) ? 0
+                : target == typeof(object) ? 1 : 100;
+        if (v.Type == Vb6Value.ValueType.Nothing || v.Type == Vb6Value.ValueType.Null
+            || v.Type == Vb6Value.ValueType.EmptyVariant)
+            return !target.IsValueType || Nullable.GetUnderlyingType(target) != null ? 0 : 100;
+        if (target == typeof(object))
+            return 1;
+        if (v.Type == Vb6Value.ValueType.String)
+        {
+            if (target == typeof(string)) return 0;
+            if (target == typeof(char) && ((string)v.Value!).Length == 1) return 1;
+            if (target.IsEnum) return 2;
+            if (IsNumeric(target) || target == typeof(DateTime) || target == typeof(bool)) return 2;
+            return 100;
+        }
+        if (v.Type == Vb6Value.ValueType.Integer)
+        {
+            if (target == typeof(int)) return 0;
+            if (target == typeof(long) || target == typeof(short) || target == typeof(byte)
+                || target == typeof(float) || target == typeof(double) || target == typeof(decimal)) return 1;
+            if (target == typeof(bool)) return 2;
+            if (target.IsEnum) return 1;
+            return 100;
+        }
+        if (v.Type == Vb6Value.ValueType.Single)
+        {
+            if (target == typeof(float)) return 0;
+            if (IsNumeric(target)) return 1;
+            return 100;
+        }
+        if (v.Type == Vb6Value.ValueType.Double)
+        {
+            if (target == typeof(double)) return 0;
+            if (IsNumeric(target)) return 1;
+            return 100;
+        }
+        if (v.Type == Vb6Value.ValueType.Boolean)
+        {
+            if (target == typeof(bool)) return 0;
+            if (IsNumeric(target)) return 2;
+            return 100;
+        }
+        if (v.Type == Vb6Value.ValueType.Date)
+        {
+            if (target == typeof(DateTime)) return 0;
+            if (target == typeof(string)) return 2;
+            return 100;
+        }
+        if (v.Value is VBArray arrayValue)
+        {
+            if (target.IsArray)
+            {
+                // The cost follows the elements: a VB6 string array
+                // converts to string[] for free but to object[] at a cost,
+                // so String.Join(string, string[]) beats
+                // String.Join(string, object[]).
+                var elementType = target.GetElementType()!;
+                if (!arrayValue.IsDefined)
+                    return 1;
+                var elementCost = 0;
+                for (var i = arrayValue.LowerBound(); i <= arrayValue.UpperBound(); i++)
+                    elementCost = Math.Max(elementCost,
+                        ConversionCost(arrayValue.GetValue(new[] { i }), elementType));
+                return elementCost >= 100 ? 100 : elementCost;
+            }
+            if (target.IsGenericType && typeof(IEnumerable).IsAssignableFrom(target)) return 2;
+            return 100;
+        }
+        return 100;
+    }
+
+    private static bool IsNumeric(Type t) => t == typeof(int) || t == typeof(long)
+        || t == typeof(short) || t == typeof(byte) || t == typeof(sbyte)
+        || t == typeof(uint) || t == typeof(ulong) || t == typeof(ushort)
+        || t == typeof(float) || t == typeof(double) || t == typeof(decimal);
+
+    internal static object? ToDotNet(Vb6Value v) => ToDotNet(v, null);
+
+    private static object? ToDotNet(Vb6Value v, Type? targetHint)
+    {
+        if (v.Value is DotNetObjectProxy proxy)
+            return proxy.Target;
+        if (v.Type == Vb6Value.ValueType.Nothing || v.Type == Vb6Value.ValueType.Null
+            || v.Type == Vb6Value.ValueType.EmptyVariant)
+            return null;
+        if (v.Value is VBArray array)
+            return VbArrayToDotNet(array, targetHint);
+        return v.Value switch
+        {
+            string s => s,
+            int i => targetHint == typeof(long) ? (object)(long)i : i,
+            float f => f,
+            double d => d,
+            bool b => b,
+            DateTime dt => dt,
+            _ => v.Value?.ToString(),
+        };
+    }
+
+    private static object? VbArrayToDotNet(VBArray array, Type? targetHint)
+    {
+        if (!array.IsDefined)
+            return null;
+        var length = array.Length();
+        var lower = array.LowerBound();
+        Type elementType = typeof(object);
+        if (targetHint != null)
+        {
+            if (targetHint.IsArray)
+                elementType = targetHint.GetElementType()!;
+            else if (targetHint.IsGenericType
+                && targetHint.GetGenericArguments().Length == 1
+                && typeof(IEnumerable).IsAssignableFrom(targetHint))
+                elementType = targetHint.GetGenericArguments()[0];
+        }
+        var result = Array.CreateInstance(elementType, length);
+        for (var i = 0; i < length; i++)
+            result.SetValue(ConvertArg(array.GetValue(new[] { lower + i }), elementType), i);
+        return result;
+    }
+
+    // Converts one VB6 argument to a .NET parameter value, following the
+    // cost table above (so a scored overload always converts).
+    internal static object? ConvertArg(Vb6Value v, Type target)
+    {
+        if (target.IsByRef)
+            target = target.GetElementType()!;
+        var underlying = Nullable.GetUnderlyingType(target);
+        if (underlying != null)
+            target = underlying;
+        if (v.Value is DotNetObjectProxy proxy)
+            return proxy.Target;
+        if (v.Type == Vb6Value.ValueType.Nothing || v.Type == Vb6Value.ValueType.Null
+            || v.Type == Vb6Value.ValueType.EmptyVariant)
+            return null;
+        if (v.Value is VBArray array)
+        {
+            if (target.IsArray || (target.IsGenericType && typeof(IEnumerable).IsAssignableFrom(target)))
+                return VbArrayToDotNet(array, target);
+            throw new VBErrorRaisedException(13, "Type mismatch (array cannot be converted)", "DotNet");
+        }
+        if (target == typeof(object))
+            return ToDotNet(v);
+        if (target.IsInstanceOfType(v.Value))
+            return v.Value;
+        if (target.IsEnum)
+        {
+            if (v.Type == Vb6Value.ValueType.String)
+                return Enum.Parse(target, (string)v.Value!);
+            return Enum.ToObject(target, Convert.ToInt64(ToDouble(v)));
+        }
+        if (target == typeof(string))
+            return v.Type == Vb6Value.ValueType.String ? (string)v.Value! : v.Value?.ToString() ?? "";
+        if (target == typeof(char))
+            return ((string)v.Value!)[0];
+        if (IsNumeric(target) || target == typeof(bool))
+            return Convert.ChangeType(ToDotNetNumber(v), target, System.Globalization.CultureInfo.InvariantCulture);
+        if (target == typeof(DateTime))
+        {
+            if (v.Type == Vb6Value.ValueType.Date)
+                return (DateTime)v.Value!;
+            if (v.Type == Vb6Value.ValueType.String)
+                return DateTime.Parse((string)v.Value!, System.Globalization.CultureInfo.InvariantCulture);
+            return DateTime.FromOADate(ToDouble(v));
+        }
+        throw new VBErrorRaisedException(13,
+            $"Type mismatch (cannot convert VB6 {v.Type} to {target.FullName})", "DotNet");
+    }
+
+    private static object ToDotNetNumber(Vb6Value v)
+    {
+        if (v.Type == Vb6Value.ValueType.Integer) return (int)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Single) return (float)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Double) return (double)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Boolean) return (bool)v.Value! ? -1 : 0;
+        if (v.Type == Vb6Value.ValueType.String
+            && double.TryParse((string)v.Value!,
+                System.Globalization.NumberStyles.Float, System.Globalization.CultureInfo.InvariantCulture, out var d))
+            return d;
+        if (v.Type == Vb6Value.ValueType.Date) return ((DateTime)v.Value!).ToOADate();
+        throw new VBErrorRaisedException(13, "Type mismatch (number expected)", "DotNet");
+    }
+
+    internal static double ToDouble(Vb6Value v)
+    {
+        if (v.Type == Vb6Value.ValueType.Integer) return (int)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Single) return (float)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Double) return (double)v.Value!;
+        if (v.Type == Vb6Value.ValueType.Boolean) return (bool)v.Value! ? -1 : 0;
+        if (v.Type == Vb6Value.ValueType.String
+            && double.TryParse((string)v.Value!, System.Globalization.NumberStyles.Float,
+                System.Globalization.CultureInfo.InvariantCulture, out var d))
+            return d;
+        throw new VBErrorRaisedException(13, "Type mismatch (number expected)", "DotNet");
+    }
+
+    // Converts a .NET return value back to a VB6 value. Primitives map to
+    // their VB6 counterparts; arrays and enumerables become 0-based VB6
+    // arrays; any other object is wrapped in a DotNetObjectProxy so VB6
+    // code can call its members through DotNet.Invoke (or directly).
+    internal static Vb6Value FromDotNet(object? obj)
+    {
+        switch (obj)
+        {
+            case null:
+                return Vb6Value.Nothing;
+            case string s:
+                return new Vb6Value(s);
+            case bool b:
+                return new Vb6Value(b);
+            case int i:
+                return new Vb6Value(i);
+            case long l:
+                // VB6 Long is 32-bit in this interpreter (M2); a wider
+                // .NET long becomes a Double rather than overflowing.
+                return l >= int.MinValue && l <= int.MaxValue
+                    ? new Vb6Value((int)l)
+                    : new Vb6Value((double)l);
+            case short s:
+                return new Vb6Value((int)s);
+            case byte b:
+                return new Vb6Value((int)b);
+            case float f:
+                return new Vb6Value(f);
+            case double d:
+                return new Vb6Value(d);
+            case decimal m:
+                return new Vb6Value((double)m);
+            case DateTime dt:
+                return new Vb6Value(dt);
+            case char c:
+                return new Vb6Value(c.ToString());
+            case Enum e:
+                return new Vb6Value(Convert.ToInt32(e));
+            case Array array:
+                return DotNetArrayToVb(array);
+            case IEnumerable:
+                // A .NET collection object (List<T>, Dictionary<,>, ...)
+                // stays an object: VB6 code keeps calling its members
+                // through DotNet.Invoke or directly. Only real .NET arrays
+                // become VB6 arrays (see the Array case above), and
+                // JsonDeserialize converts collections to VB6 arrays
+                // explicitly (it is the JSON-array case).
+                return new Vb6Value(new DotNetObjectProxy(obj));
+            default:
+                return new Vb6Value(new DotNetObjectProxy(obj));
+        }
+    }
+
+    private static Vb6Value DotNetArrayToVb(Array array)
+    {
+        var items = new List<Vb6Value>();
+        foreach (var item in array)
+            items.Add(FromDotNet(item));
+        return ToVbArray(items);
+    }
+
+    private static Vb6Value DotNetEnumerableToVb(IEnumerable enumerable)
+    {
+        var items = new List<Vb6Value>();
+        foreach (var item in enumerable)
+            items.Add(FromDotNet(item));
+        return ToVbArray(items);
+    }
+
+    private static Vb6Value ToVbArray(List<Vb6Value> items)
+    {
+        var arrayType = new Vb6Value.ValueType(Vb6Value.ValueType.EmptyVariant, true);
+        var value = new Vb6Value(arrayType,
+            new List<(int, int)> { (0, items.Count - 1) });
+        var array = (VBArray)value.Value!;
+        for (var i = 0; i < items.Count; i++)
+            array.SetValue(new[] { i }, items[i]);
+        return value;
+    }
+
+    // ---- Argument helpers ----
+
+    private static string RequireString(Vb6Value v, string what)
+    {
+        if (v.Type == Vb6Value.ValueType.String)
+            return (string)v.Value!;
+        throw new VBErrorRaisedException(13, $"Type mismatch ({what} must be a String)", "DotNet");
+    }
+
+    private static object RequireObject(Vb6Value v, string what)
+    {
+        if (v.Value is DotNetObjectProxy proxy)
+            return proxy.Target;
+        throw new VBErrorRaisedException(424, $"Object required ({what} is not a .NET object)", "DotNet");
+    }
+
+    // ---- .NET exception -> VB6 Err mapping (plan §5.1) ----
+
+    internal static VBErrorRaisedException MapError(Exception ex)
+    {
+        if (ex is VBErrorRaisedException raised)
+            return raised;
+        if (ex is TargetInvocationException invocation && invocation.InnerException != null)
+            return MapError(invocation.InnerException);
+        var description = ex.Message;
+        var number = ex switch
+        {
+            FileNotFoundException => 53,
+            DirectoryNotFoundException => 76,
+            UnauthorizedAccessException => 70,
+            IOException => 57,
+            HttpRequestException => 440,
+            TaskCanceledException => 440,
+            ArgumentException => 5,
+            TypeLoadException => 429,
+            MissingMethodException => 438,
+            MissingMemberException => 438,
+            AmbiguousMatchException => 450,
+            InvalidOperationException => 5,
+            NotSupportedException => 5,
+            JsonException => 5,
+            _ => 440,
+        };
+        if (number == 440)
+            description = $"Automation error ({ex.GetType().Name}: {ex.Message})";
+        return new VBErrorRaisedException(number, description, "DotNet");
+    }
+}
