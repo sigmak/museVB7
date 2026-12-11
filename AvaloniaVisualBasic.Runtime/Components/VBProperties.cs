@@ -128,6 +128,16 @@ public static class VBProperties
 
     public static PropertyClass<bool> LockedProperty = new PropertyClass<bool>("Locked", "Determines whether a control can be edited.", PropertyCategory.Behavior, false);
 
+    // VB7 M3 phase 2: PictureBox graphics properties. Coordinates are in
+    // the runtime's unit (pixels), matching Width/Height — not VB6 twips.
+    public static PropertyClass<double> ScaleWidthProperty = new PropertyClass<double>("ScaleWidth", "Returns the width of a PictureBox in pixels (read-only).", PropertyCategory.Position, 0);
+
+    public static PropertyClass<double> ScaleHeightProperty = new PropertyClass<double>("ScaleHeight", "Returns the height of a PictureBox in pixels (read-only).", PropertyCategory.Position, 0);
+
+    public static PropertyClass<double> CurrentXProperty = new PropertyClass<double>("CurrentX", "Returns/sets the horizontal coordinate for the next graphics method.", PropertyCategory.Position, 0);
+
+    public static PropertyClass<double> CurrentYProperty = new PropertyClass<double>("CurrentY", "Returns/sets the vertical coordinate for the next graphics method.", PropertyCategory.Position, 0);
+
     public static PropertyClass<VBStartupPosition> StartUpPositionProperty = new PropertyClass<VBStartupPosition>("StartUpPosition", "Returns or sets a value specyfing the position of a Form when it first appears.", PropertyCategory.Position, VBStartupPosition.StartUpWindowsDefault);
 
     public static PropertyClass<bool> ShowInTaskbarProperty = new PropertyClass<bool>("ShowInTaskbar", "Determines whether a Form or MDIForm object appears in the Windows 95 taskbar.", PropertyCategory.Misc, true);

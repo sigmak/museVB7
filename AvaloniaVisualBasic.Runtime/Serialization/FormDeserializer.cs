@@ -54,12 +54,12 @@ public class FormDeserializer
         var form = new FormDefinition(owner, "");
         var components = new List<ComponentInstance>();
 
-        void LoadRecur(VBSerializedComponent serializedComponent)
+        ComponentInstance? LoadRecur(VBSerializedComponent serializedComponent)
         {
             if (!componentsByTypeNames.TryGetValue(serializedComponent.Type, out var componentClass))
             {
                 errorSink.LogError($"Class {serializedComponent.Type} of control {serializedComponent.Name} was not a loaded control class.");
-                return;
+                return null;
             }
 
             var instance = new ComponentInstance(componentClass, serializedComponent.Name);
@@ -85,6 +85,15 @@ public class FormDeserializer
                 }
 
                 var val = serializedProperty.Value;
+                // VB7 M3 phase 2: binary properties (Picture, Icon, ...)
+                // live in the companion .frx file, which is not loaded.
+                // Skip them (with a note) instead of storing a reference
+                // string the control could never use.
+                if (val is string stringVal && VbFrmFormatDeserializer.IsFrxReference(stringVal))
+                {
+                    errorSink.LogError($"Property {serializedProperty.Key} in {serializedComponent.Name} is stored in the .frx file and was not loaded.");
+                    continue;
+                }
                 void InvalidValue() => errorSink.LogError($"Property {serializedProperty.Key} in {serializedComponent.Name} had an invalid value.");
                 if (propertyClass.PropertyType == typeof(string))
                 {
@@ -176,8 +185,23 @@ public class FormDeserializer
                 }
             }
 
+            // VB7 M3 phase 2: a menu's nested components in the .frm file
+            // are its submenu items. Record them in SubItemsProperty (the
+            // same list the menu editor maintains) so the runtime can build
+            // the menu tree; the flat component list still contains every
+            // item, and VBLoader skips the ones listed here.
+            var menuChildren = new List<ComponentInstance>();
             foreach (var nested in serializedComponent.SubComponents)
-                LoadRecur(nested);
+            {
+                var child = LoadRecur(nested);
+                if (child != null && ReferenceEquals(componentClass, MenuComponentClass.Instance)
+                    && ReferenceEquals(child.BaseClass, MenuComponentClass.Instance))
+                    menuChildren.Add(child);
+            }
+
+            if (menuChildren.Count > 0)
+                instance.SetProperty(MenuComponentClass.SubItemsProperty, menuChildren);
+            return instance;
         }
 
         LoadRecur(rootComponent);

@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Antlr4.Runtime.Tree;
 using Avalonia.Controls;
 using AvaloniaVisualBasic.Runtime.AvaloniaInterop;
+using AvaloniaVisualBasic.Runtime.BuiltinControls;
 using AvaloniaVisualBasic.Runtime.Components;
 
 #pragma warning disable CS1998 // Async method lacks 'await' operators and will run synchronously
@@ -1441,6 +1442,13 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
                 "Method call with no object (no With block is active)");
         var identifier = context.ambiguousIdentifier().GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Empty method identifier");
+        // VB7 M3 phase 2: graphics methods take coordinate pairs, which
+        // the grammar parses as structs — they must be parsed from the
+        // syntax tree before normal argument evaluation (which cannot
+        // express a `(x, y)` pair or a `(x1, y1)-(x2, y2)` segment).
+        if (value.Type == Vb6Value.ValueType.Control && value.Value is VBPictureBox pictureBox
+            && await VBGraphics.TryExecuteStatement(pictureBox, identifier, context.argsCall(), expressionExecutor, context))
+            return default;
         var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
 
         if (value.Type == Vb6Value.ValueType.CSharpProxyObject)

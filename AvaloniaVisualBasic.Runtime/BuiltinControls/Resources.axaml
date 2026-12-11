@@ -88,11 +88,20 @@
     </ControlTheme>
 
 
+    <!-- VB7 M3 phase 2: the picture image plus the graphics drawing
+         surface. The parts are named PART_Image / PART_Surface and are
+         wired up by VBPictureBox.OnApplyTemplate; the control keeps all
+         state itself, so it also works headless (no template applied). -->
     <ControlTheme x:Key="{x:Type builtinControls:VBPictureBox}"
                   TargetType="builtinControls:VBPictureBox">
         <Setter Property="Template">
             <ControlTemplate>
-                <ClassicBorderDecorator BorderStyle="Sunken" BorderThickness="2" Background="{TemplateBinding Background}" />
+                <ClassicBorderDecorator BorderStyle="Sunken" BorderThickness="2" Background="{TemplateBinding Background}">
+                    <Grid>
+                        <Image Name="PART_Image" Stretch="None" HorizontalAlignment="Left" VerticalAlignment="Top" />
+                        <builtinControls:VBDrawingSurface Name="PART_Surface" />
+                    </Grid>
+                </ClassicBorderDecorator>
             </ControlTemplate>
         </Setter>
     </ControlTheme>
