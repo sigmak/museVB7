@@ -9,5 +9,9 @@ public enum ControlFlow
     ExitFunction,
     ExitProperty,
     ExitSub,
-    ContinueDo
+    ContinueDo,
+    // VB7 M2: a Resume statement executed. The target statement index is
+    // held by StatementExecutor (resumeTargetIndex); the outermost block
+    // loop consumes it. Only produced by VisitResumeStmt.
+    Resume
 }

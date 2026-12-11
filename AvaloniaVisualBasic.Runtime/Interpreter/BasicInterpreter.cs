@@ -17,12 +17,20 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
 {
     public ModuleExecutionContext ExecutionContext { get; }
     public VB6BuiltIns BuiltIns { get; }
+    // VB7 M2: the shared Err object state. Like VB6, Err is global to the
+    // run; the On Error handler itself is per-procedure (StatementExecutor).
+    public VBErrorState ErrorState { get; } = new();
+    // VB7 M2: sequential file I/O state (Open/Print/Input/Close). One set of
+    // open files per interpreter run, like VB6's per-process file table.
+    public VBFileIO FileIO { get; } = new();
     private readonly IBasicStandardLibrary stdLib;
     private readonly ExecutionEnvironment rootEnv;
     private readonly string code;
     private PrePass prepass;
 
     public PrePass PrePass => prepass;
+    // VB7 M2: true after `Option Compare Text` (set by PrePass).
+    public bool TextCompare => prepass.TextCompare;
 
     public BasicInterpreter(IBasicStandardLibrary stdLib,
         ModuleExecutionContext executionContext,
@@ -31,6 +39,7 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
     {
         ExecutionContext = executionContext;
         BuiltIns = new VB6BuiltIns(stdLib);
+        BuiltIns.FileIO = FileIO;
         this.stdLib = stdLib;
         this.rootEnv = rootEnv;
         this.code = code;
@@ -49,6 +58,9 @@ public partial class BasicInterpreter : IAntlrErrorListener<IToken>, IAntlrError
 
         prepass = new PrePass(rootEnv, executionContext.State);
         prepass.Visit(tree);
+        // VB7 M2: string functions use the module's Option Compare mode
+        // when their compare argument is omitted.
+        BuiltIns.TextCompare = prepass.TextCompare;
     }
 
     public async Task Execute()

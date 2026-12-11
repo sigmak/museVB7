@@ -47,6 +47,15 @@ public abstract class VB6Visitor<T> : VB6BaseVisitor<T>
             }
             return false;
         }
+        if (typeof(TT) == typeof(string))
+        {
+            if (val.Type == Vb6Value.ValueType.String)
+            {
+                tout = (TT)val.Value!;
+                return true;
+            }
+            return false;
+        }
         if (typeof(TT) == typeof(float))
         {
             if (val.Type == Vb6Value.ValueType.Integer)

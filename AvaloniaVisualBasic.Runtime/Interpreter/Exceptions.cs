@@ -25,6 +25,27 @@ public class VBRunTimeException : Exception
     }
 }
 
+// VB7 M2: a VB6 runtime error raised by VB6 code itself (`Error n` or
+// `Err.Raise n`), as opposed to VBRunTimeException, which the interpreter
+// raises for errors it detects. The On Error handler in StatementExecutor
+// maps both to the Err object.
+public class VBErrorRaisedException : Exception
+{
+    public int Number { get; }
+    public string Description { get; }
+    // `new`: Exception already has a Source property (the assembly name);
+    // VB6's Err.Source is the error source string.
+    public new string Source { get; }
+
+    public VBErrorRaisedException(int number, string description, string source = "")
+        : base($"Run-time error '{number}':\n\n{description}")
+    {
+        Number = number;
+        Description = description;
+        Source = source;
+    }
+}
+
 public class VBCompileErrorException : Exception
 {
     public int? Line { get; init; }

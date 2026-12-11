@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.IO;
 using System.Linq;
 using System.Threading.Tasks;
 using Antlr4.Runtime.Tree;
@@ -16,7 +17,43 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
     private readonly BasicInterpreter interpreter;
     private readonly ExecutionEnvironment currentEnv;
 
-    private ExpressionExecutor expressionExecutor => new ExpressionExecutor(interpreter, currentEnv);
+    private ExpressionExecutor expressionExecutor
+    {
+        get
+        {
+            var executor = new ExpressionExecutor(interpreter, currentEnv);
+            executor.WithStack = withStack;
+            return executor;
+        }
+    }
+
+    // VB7 M2: `With` block stack for this procedure. The innermost With
+    // object is at the end of the list.
+    private readonly List<Vb6Value> withStack = new();
+
+    // VB7 M2: On Error handler state, per procedure (one StatementExecutor
+    // is created per Execute/ExecuteSub call, so this is per-procedure, as
+    // in VB6). The Err object itself lives on the interpreter (shared).
+    private enum ErrorHandlerMode { None, ResumeNext, GoToLabel }
+    private ErrorHandlerMode errorHandlerMode;
+    private string? errorHandlerLabel;
+    // True while the handler block is running (after a GoTo jump). While
+    // true, a further error propagates instead of re-entering the handler,
+    // until Resume / a new On Error statement runs.
+    private bool handlingError;
+    // Index, within the outermost block, of the statement that raised the
+    // error currently being handled (-1 when none).
+    private int lastErrorStatementIndex = -1;
+    // Target index requested by a Resume statement, consumed by the
+    // outermost block loop.
+    private int resumeTargetIndex = -1;
+    // Label requested by `Resume <label>` (null for Resume / Resume Next).
+    private string? resumeLabel;
+    // Nesting depth of VisitBlock calls for this executor. Only the
+    // outermost block (depth 1) does error handling; nested blocks (If /
+    // For / Do / With bodies) let errors propagate to it, so Resume
+    // re-executes the whole top-level statement that failed.
+    private int blockDepth;
 
     public StatementExecutor(BasicInterpreter interpreter,
         ExecutionEnvironment currentEnv)
@@ -27,6 +64,21 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitBlock(VB6Parser.BlockContext context)
     {
+        blockDepth++;
+        try
+        {
+            if (blockDepth == 1)
+                return await VisitBlockWithErrorHandling(context);
+            return await VisitBlockPlain(context);
+        }
+        finally
+        {
+            blockDepth--;
+        }
+    }
+
+    private async Task<ControlFlow> VisitBlockPlain(VB6Parser.BlockContext context)
+    {
         foreach (var stmt in context.blockStmt())
         {
             var ret = await Visit(stmt);
@@ -35,6 +87,131 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         }
 
         return ControlFlow.Nothing;
+    }
+
+    // VB7 M2: the outermost block of a procedure, with On Error handling.
+    // A VBRunTimeException (or a mapped .NET exception) raised by a
+    // statement is caught here when a handler is active and we are not
+    // already inside the handler. Compile errors (VBCompileErrorException)
+    // and NotImplementedException are never caught: those are not runtime
+    // errors in VB6 either.
+    private async Task<ControlFlow> VisitBlockWithErrorHandling(VB6Parser.BlockContext context)
+    {
+        var stmts = context.blockStmt();
+        var labels = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        for (var labelIndex = 0; labelIndex < stmts.Length; labelIndex++)
+        {
+            if (stmts[labelIndex].lineLabel() is { } lineLabel)
+                labels[lineLabel.ambiguousIdentifier().GetText()] = labelIndex;
+        }
+
+        var i = 0;
+        while (i < stmts.Length)
+        {
+            ControlFlow ret;
+            try
+            {
+                ret = await Visit(stmts[i]);
+            }
+            catch (Exception ex) when (IsRuntimeError(ex))
+            {
+                if (handlingError || errorHandlerMode == ErrorHandlerMode.None)
+                {
+                    // An unhandled runtime error escapes as a
+                    // VBRunTimeException with the VB6 error number, never
+                    // as the raw .NET exception (e.g. DivideByZeroException
+                    // becomes run-time error 11).
+                    if (ex is VBRunTimeException or VBErrorRaisedException)
+                        throw;
+                    var (unhandledNumber, unhandledDescription) = MapRuntimeError(ex);
+                    throw new VBRunTimeException(context,
+                        new VBStandardError(unhandledNumber, unhandledDescription));
+                }
+                var (number, description) = MapRuntimeError(ex);
+                interpreter.ErrorState.Set(number, description);
+                lastErrorStatementIndex = i;
+                if (errorHandlerMode == ErrorHandlerMode.ResumeNext)
+                {
+                    i++;
+                    continue;
+                }
+                // GoTo label: jump to the label; the label statement itself
+                // is a no-op (VisitLineLabel), execution continues after it.
+                if (errorHandlerLabel == null || !labels.TryGetValue(errorHandlerLabel, out var labelIndex))
+                    throw new VBCompileErrorException($"Label '{errorHandlerLabel}' not defined");
+                handlingError = true;
+                i = labelIndex;
+                continue;
+            }
+
+            if (ret == ControlFlow.Resume)
+            {
+                // VisitResumeStmt stored the target index (or label). Resume
+                // clears Err.
+                interpreter.ErrorState.Clear();
+                handlingError = false;
+                lastErrorStatementIndex = -1;
+                if (resumeLabel != null)
+                {
+                    if (!labels.TryGetValue(resumeLabel, out var labelIndex))
+                        throw new VBCompileErrorException($"Label '{resumeLabel}' not defined");
+                    i = labelIndex;
+                    resumeLabel = null;
+                }
+                else
+                {
+                    i = resumeTargetIndex;
+                }
+                resumeTargetIndex = -1;
+                continue;
+            }
+            if (ret != ControlFlow.Nothing)
+                return ret;
+            i++;
+        }
+
+        return ControlFlow.Nothing;
+    }
+
+    private static bool IsRuntimeError(Exception ex) => ex is VBRunTimeException
+        or VBErrorRaisedException
+        or DivideByZeroException
+        or IndexOutOfRangeException
+        or OverflowException
+        or FileNotFoundException
+        or DirectoryNotFoundException
+        or UnauthorizedAccessException
+        or IOException;
+
+    // Maps a caught exception to the (Err.Number, Err.Description) VB6
+    // reports for it.
+    private static (int Number, string Description) MapRuntimeError(Exception ex)
+    {
+        switch (ex)
+        {
+            case VBErrorRaisedException raised:
+                return (raised.Number, raised.Description);
+            case VBRunTimeException runtime when runtime.Error.ErrNo != 0:
+                return (runtime.Error.ErrNo, runtime.Error.Description);
+            case VBRunTimeException runtime:
+                return (0, runtime.Message);
+            case DivideByZeroException:
+                return (11, "Division by zero");
+            case IndexOutOfRangeException:
+                return (9, "Subscript out of range");
+            case OverflowException:
+                return (6, "Overflow");
+            case FileNotFoundException:
+                return (53, "File not found");
+            case DirectoryNotFoundException:
+                return (76, "Path not found");
+            case UnauthorizedAccessException:
+                return (70, "Permission denied");
+            case IOException:
+                return (57, "Device I/O error");
+            default:
+                return (5, ex.Message);
+        }
     }
 
     public override async Task<ControlFlow> VisitAppActivateStmt(VB6Parser.AppActivateStmtContext context)
@@ -70,7 +247,18 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitCloseStmt(VB6Parser.CloseStmtContext context)
     {
-        throw new NotImplementedException("Close not implemented");
+        // VB7 M2: Close [#n[, #m...]] — no file numbers means close all.
+        if (context.valueStmt().Length == 0)
+        {
+            interpreter.FileIO.CloseAll();
+            return ControlFlow.Nothing;
+        }
+        foreach (var valueStmt in context.valueStmt())
+        {
+            var number = AsType<int>(await expressionExecutor.EvaluateValue(valueStmt));
+            interpreter.FileIO.Close(number);
+        }
+        return ControlFlow.Nothing;
     }
 
     // VB7 M2: Const defines named constants at the point where the statement
@@ -190,12 +378,44 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitEraseStmt(VB6Parser.EraseStmtContext context)
     {
-        throw new NotImplementedException("Erase not implemented");
+        // VB7 M2: Erase arr[, arr2...]
+        //  - fixed-size array: every element is reset to its default value.
+        //  - dynamic array (declared `Dim a()` with no bounds): the array
+        //    is deallocated (becomes undefined, like a fresh `Dim a()`).
+        foreach (var valueStmt in context.valueStmt())
+        {
+            var name = valueStmt.GetText();
+            if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, name, out var value))
+                throw new VBCompileErrorException("Unknown variable " + name);
+            if (!value.Type.IsArray || value.Value is not VBArray array)
+                throw new VBRunTimeException(context, VBStandardError.TypeMismatch, $"'{name}' is not an array");
+            if (!array.IsDefined)
+                continue; // already deallocated
+            var firstElement = array.GetValue(array.FirstIndex());
+            var defaultValue = new Vb6Value(firstElement.Type);
+            if (array.IsFixedSize)
+            {
+                array.ResetAll(defaultValue);
+            }
+            else
+            {
+                // Dynamic array: deallocate. Keep the element type so a
+                // later ReDim works.
+                interpreter.ExecutionContext.TryUpdateVariable(currentEnv, name,
+                    new Vb6Value(value.Type));
+            }
+        }
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitErrorStmt(VB6Parser.ErrorStmtContext context)
     {
-        throw new NotImplementedException("Error not implemented");
+        // VB7 M2: `Error n` raises runtime error n. A string argument is
+        // not supported (VB6's Error statement takes a number here).
+        var value = await expressionExecutor.EvaluateValue(context.valueStmt());
+        if (!TryUnpack(value, out int number))
+            throw new VBRunTimeException(context, VBStandardError.TypeMismatch, "Error statement requires an error number");
+        throw new VBErrorRaisedException(number, VBErrorDescriptions.Lookup(number));
     }
 
     public override async Task<ControlFlow> VisitContinueStmt(VB6Parser.ContinueStmtContext context)
@@ -374,7 +594,16 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitInputStmt(VB6Parser.InputStmtContext context)
     {
-        throw new NotImplementedException("Input not implemented");
+        // VB7 M2: Input #n, var[, var...] — read comma-separated values.
+        var fileNumber = AsType<int>(await expressionExecutor.EvaluateValue(context.valueStmt(0)));
+        var values = interpreter.FileIO.Input(fileNumber, context.valueStmt().Length - 1, context);
+        for (var i = 1; i < context.valueStmt().Length; i++)
+        {
+            var target = context.valueStmt(i).GetText();
+            if (!interpreter.ExecutionContext.TryUpdateVariable(currentEnv, target, values[i - 1]))
+                throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Variable " + target + " is not declared");
+        }
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitKillStmt(VB6Parser.KillStmtContext context)
@@ -402,14 +631,52 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             if (membersCall.dictionaryCallStmt() != null ||
                 membersCall.iCS_S_ProcedureOrArrayCall() != null)
                 throw new NotImplementedException("dict or procorarray not supported yet");
-            var identifier = membersCall.iCS_S_VariableOrProcedureCall().GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
-            if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, identifier, out var variable))
-                throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Can't find variable " + identifier);
+            // VB7 M2: the base object is either a named variable, the Err
+            // object, or (for `.Member = ...` inside With) the With object.
+            Vb6Value variable;
+            string identifier;
+            if (membersCall.iCS_S_VariableOrProcedureCall() is { } memberBaseCall)
+            {
+                identifier = memberBaseCall.ambiguousIdentifier().GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null variable name");
+                if (string.Equals(identifier, "Err", StringComparison.OrdinalIgnoreCase))
+                {
+                    variable = new Vb6Value(new VBErrObject(interpreter.ErrorState));
+                }
+                else if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, identifier, out variable))
+                    throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Can't find variable " + identifier);
+            }
+            else if (withStack.Count > 0)
+            {
+                identifier = "(With)";
+                variable = withStack[^1];
+            }
+            else
+                throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                    "Member assignment with no object (no With block is active)");
 
             if (membersCall.iCS_S_MemberCall().Length != 1)
                 throw new NotImplementedException("Only single member call (single dot) is supported as of now");
 
             var memberIdentifier = membersCall.iCS_S_MemberCall()[0].GetText().TrimStart('.') ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null member name");
+
+            // VB7 M2: Err.Number / Err.Description / Err.Source assignment.
+            if (variable.Type == Vb6Value.ValueType.CSharpProxyObject && variable.Value is VBErrObject errObj)
+            {
+                switch (memberIdentifier.ToLowerInvariant())
+                {
+                    case "number":
+                        interpreter.ErrorState.Set(AsType<int>(value), interpreter.ErrorState.Description, interpreter.ErrorState.Source);
+                        return ControlFlow.Nothing;
+                    case "description":
+                        interpreter.ErrorState.Set(interpreter.ErrorState.Number, value.Value?.ToString() ?? "", interpreter.ErrorState.Source);
+                        return ControlFlow.Nothing;
+                    case "source":
+                        interpreter.ErrorState.Set(interpreter.ErrorState.Number, interpreter.ErrorState.Description, value.Value?.ToString() ?? "");
+                        return ControlFlow.Nothing;
+                    default:
+                        throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Err has no member '{memberIdentifier}'");
+                }
+            }
 
             if (variable.Type != Vb6Value.ValueType.Control ||
                 variable.Value is not Control control)
@@ -465,12 +732,20 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitLineInputStmt(VB6Parser.LineInputStmtContext context)
     {
-        throw new NotImplementedException("LineInput not implemented");
+        // VB7 M2: Line Input #n, var — read a whole line as a string.
+        var fileNumber = AsType<int>(await expressionExecutor.EvaluateValue(context.valueStmt(0)));
+        var line = interpreter.FileIO.LineInput(fileNumber, context);
+        var target = context.valueStmt(1).GetText();
+        if (!interpreter.ExecutionContext.TryUpdateVariable(currentEnv, target, new Vb6Value(line)))
+            throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Variable " + target + " is not declared");
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitLineLabel(VB6Parser.LineLabelContext context)
     {
-        throw new NotImplementedException("LineLabel not implemented");
+        // VB7 M2: a label (`Handler:`) is a no-op at run time; it only
+        // marks the jump target for On Error GoTo / Resume <label>.
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitLoadStmt(VB6Parser.LoadStmtContext context)
@@ -510,7 +785,36 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitOnErrorStmt(VB6Parser.OnErrorStmtContext context)
     {
-        throw new NotImplementedException("OnError not implemented");
+        // VB7 M2: On Error GoTo <label> | On Error GoTo 0 | On Error GoTo -1
+        // | On Error Resume Next. The handler is per-procedure; the
+        // outermost block loop in VisitBlock does the catching.
+        // Note: `On Error GoTo 0` disables the handler but does not clear
+        // Err; `On Error GoTo -1` disables it and clears Err (VB6).
+        if (context.RESUME() != null)
+        {
+            errorHandlerMode = ErrorHandlerMode.ResumeNext;
+            errorHandlerLabel = null;
+            handlingError = false;
+            return ControlFlow.Nothing;
+        }
+
+        // GOTO <value>: a number (0 / -1) or a label name. Labels are not
+        // variables, so the text is used directly instead of evaluating it.
+        var targetText = context.valueStmt().GetText();
+        if (int.TryParse(targetText, out var targetNumber))
+        {
+            errorHandlerMode = ErrorHandlerMode.None;
+            errorHandlerLabel = null;
+            handlingError = false;
+            if (targetNumber == -1)
+                interpreter.ErrorState.Clear();
+            return ControlFlow.Nothing;
+        }
+
+        errorHandlerMode = ErrorHandlerMode.GoToLabel;
+        errorHandlerLabel = targetText;
+        handlingError = false;
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitOnGoToStmt(VB6Parser.OnGoToStmtContext context)
@@ -525,12 +829,29 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitOpenStmt(VB6Parser.OpenStmtContext context)
     {
-        throw new NotImplementedException("Open not implemented");
+        // VB7 M2: Open <path> For Input|Output|Append As #n.
+        // Binary / Random modes are not supported (VB6 error 54, Bad file
+        // mode); Access / Lock / Len clauses are parsed but ignored.
+        var path = await expressionExecutor.EvaluateValue(context.valueStmt(0));
+        var fileNumber = AsType<int>(await expressionExecutor.EvaluateValue(context.valueStmt(1)));
+        if (!TryUnpack(path, out string pathString))
+            throw new VBRunTimeException(context, VBStandardError.TypeMismatch, "Open requires a file path string");
+        var mode = context.APPEND() != null ? VBFileMode.Append
+            : context.INPUT() != null ? VBFileMode.Input
+            : context.OUTPUT() != null ? VBFileMode.Output
+            : throw new VBRunTimeException(context, VBStandardError.BadFileMode,
+                "Only For Input / Output / Append are supported (Binary and Random are not)");
+        interpreter.FileIO.Open(fileNumber, pathString, mode, context);
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitPrintStmt(VB6Parser.PrintStmtContext context)
     {
-        throw new NotImplementedException("Print not implemented");
+        // VB7 M2: Print #n, <output list> — sequential text output.
+        var fileNumber = AsType<int>(await expressionExecutor.EvaluateValue(context.valueStmt()));
+        var items = await EvaluateOutputList(context.outputList());
+        interpreter.FileIO.Print(fileNumber, items, context);
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitPutStmt(VB6Parser.PutStmtContext context)
@@ -550,12 +871,32 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitResetStmt(VB6Parser.ResetStmtContext context)
     {
-        throw new NotImplementedException("Reset not implemented");
+        // VB7 M2: Reset closes all open files.
+        interpreter.FileIO.CloseAll();
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitResumeStmt(VB6Parser.ResumeStmtContext context)
     {
-        throw new NotImplementedException("Resume not implemented");
+        // VB7 M2: Resume [Next | <label>] — only meaningful while handling
+        // an error. The outermost block loop consumes the target index and
+        // clears Err. Resume without an active error is VB6 error 20.
+        if (!handlingError || lastErrorStatementIndex < 0)
+            throw new VBRunTimeException(context, VBStandardError.ResumeWithoutError);
+        if (context.NEXT() != null)
+        {
+            resumeTargetIndex = lastErrorStatementIndex + 1;
+        }
+        else if (context.ambiguousIdentifier() is { } label)
+        {
+            resumeTargetIndex = -1;
+            resumeLabel = label.GetText();
+        }
+        else
+        {
+            resumeTargetIndex = lastErrorStatementIndex;
+        }
+        return ControlFlow.Resume;
     }
 
     public override async Task<ControlFlow> VisitReturnStmt(VB6Parser.ReturnStmtContext context)
@@ -607,32 +948,32 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                         var val = await expressionExecutor.EvaluateValue(caseIs.valueStmt());
                         if (caseIs.comparisonOperator().LT() != null)
                         {
-                            if (value.TryCompareTo(val) is < 0)
+                            if (value.TryCompareTo(val, interpreter.TextCompare) is < 0)
                                 return await Visit(@case.block());
                         }
                         else if (caseIs.comparisonOperator().LEQ() != null)
                         {
-                            if (value.TryCompareTo(val) is <= 0)
+                            if (value.TryCompareTo(val, interpreter.TextCompare) is <= 0)
                                 return await Visit(@case.block());
                         }
                         else if (caseIs.comparisonOperator().GT() != null)
                         {
-                            if (value.TryCompareTo(val) is > 0)
+                            if (value.TryCompareTo(val, interpreter.TextCompare) is > 0)
                                 return await Visit(@case.block());
                         }
                         else if (caseIs.comparisonOperator().GEQ() != null)
                         {
-                            if (value.TryCompareTo(val) is >= 0)
+                            if (value.TryCompareTo(val, interpreter.TextCompare) is >= 0)
                                 return await Visit(@case.block());
                         }
                         else if (caseIs.comparisonOperator().EQ() != null)
                         {
-                            if (value.Equals(val))
+                            if (value.Equals(val, interpreter.TextCompare))
                                 return await Visit(@case.block());
                         }
                         else if (caseIs.comparisonOperator().NEQ() != null)
                         {
-                            if (!value.Equals(val))
+                            if (!value.Equals(val, interpreter.TextCompare))
                                 return await Visit(@case.block());
                         }
                         else if (caseIs.comparisonOperator().IS() != null)
@@ -649,14 +990,14 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                     else if (subCond is VB6Parser.CaseCondExprValueContext caseCondExpr)
                     {
                         var val = await expressionExecutor.EvaluateValue(caseCondExpr.valueStmt());
-                        if (val.Equals(value))
+                        if (val.Equals(value, interpreter.TextCompare))
                             return await Visit(@case.block());
                     }
                     else if (subCond is VB6Parser.CaseCondExprToContext caseTo)
                     {
                         var from = await expressionExecutor.EvaluateValue(caseTo.valueStmt(0));
                         var to = await expressionExecutor.EvaluateValue(caseTo.valueStmt(1));
-                        if (value.TryCompareTo(from) is >= 0 && value.TryCompareTo(to) is <= 0)
+                        if (value.TryCompareTo(from, interpreter.TextCompare) is >= 0 && value.TryCompareTo(to, interpreter.TextCompare) is <= 0)
                         {
                             return await Visit(@case.block());
                         }
@@ -711,8 +1052,11 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitRedimStmt(VB6Parser.RedimStmtContext context)
     {
-        if (context.PRESERVE() != null)
-            throw new NotImplementedException("PRESERVE not implemented");
+        // VB7 M2: ReDim [Preserve] a(n[, ...]) [As Type]. Preserve keeps
+        // the elements that still fit in the new bounds; changing the
+        // number of dimensions with Preserve is a VB6 error (9). ReDim on
+        // a fixed-size array is VB6 error 10.
+        var preserve = context.PRESERVE() != null;
 
         foreach (var redim in context.redimSubStmt())
         {
@@ -727,13 +1071,25 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, variableName, out var value))
                 throw new VBCompileErrorException("Unknown variable " + variableName);
 
+            if (value.Value is VBArray existingArray && existingArray.IsFixedSize)
+                throw new VBRunTimeException(context, VBStandardError.ThisArrayIsFixedOrTemporarilyLocked);
+
             List<(int, int)>? dimensions = await ExtractDimensions(redim.subscripts());
             Vb6Value.ValueType type = redim.asTypeClause() != null ? ExtractType(redim.asTypeClause(), true) : value.Type;
 
             if (dimensions == null)
                 throw new VBCompileErrorException("Dimensions required");
 
-            interpreter.ExecutionContext.TryUpdateVariable(currentEnv, variableName, new Vb6Value(type, dimensions));
+            var newValue = new Vb6Value(type, dimensions);
+            if (preserve && value.Value is VBArray oldArray && oldArray.IsDefined)
+            {
+                if (oldArray.DimensionCount != dimensions.Count)
+                    throw new VBRunTimeException(context, VBStandardError.SubscriptOutOfRange,
+                        "ReDim Preserve cannot change the number of dimensions");
+                ((VBArray)newValue.Value!).CopyOverlappingFrom(oldArray);
+            }
+
+            interpreter.ExecutionContext.TryUpdateVariable(currentEnv, variableName, newValue);
         }
 
         return ControlFlow.Nothing;
@@ -761,6 +1117,9 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 var type = ExtractType(subStmt.asTypeClause(), isArray);
 
                 Vb6Value value = dimensions != null ? new Vb6Value(type, dimensions) : new Vb6Value(type);
+                // VB7 M2: see PrePass — bounds in the Dim make it fixed-size.
+                if (value.Value is VBArray declaredArray)
+                    declaredArray.IsFixedSize = dimensions != null;
 
                 interpreter.ExecutionContext.AllocVariable(currentEnv, subStmt.ambiguousIdentifier().GetText(), value);
             }
@@ -804,7 +1163,32 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitWhileWendStmt(VB6Parser.WhileWendStmtContext context)
     {
-        throw new NotImplementedException("WhileWend not implemented");
+        // VB7 M2: While <condition> ... Wend. There is no Exit While in
+        // VB6; Exit Sub / Exit Function still propagate out.
+        while (true)
+        {
+            var condition = await expressionExecutor.EvaluateValue(context.valueStmt());
+            bool conditionMet;
+            if (TryUnpack(condition, out bool b))
+                conditionMet = b;
+            else if (TryUnpack(condition, out int i))
+                conditionMet = i != 0;
+            else if (condition.IsNull)
+                conditionMet = false;
+            else
+                throw new VBRunTimeException(context, VBStandardError.TypeMismatch);
+
+            if (!conditionMet)
+                return ControlFlow.Nothing;
+
+            // The grammar has a single optional block (see VB6.g4).
+            if (context.block() is { } block)
+            {
+                var result = await Visit(block);
+                if (result != ControlFlow.Nothing)
+                    return result;
+            }
+        }
     }
 
     public override async Task<ControlFlow> VisitWidthStmt(VB6Parser.WidthStmtContext context)
@@ -814,17 +1198,91 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
     public override async Task<ControlFlow> VisitWithStmt(VB6Parser.WithStmtContext context)
     {
-        throw new NotImplementedException("With not implemented");
+        // VB7 M2: With <object> ... End With. Member accesses with no base
+        // (`.Text`) inside the block resolve against the With object; the
+        // stack also supports nested With blocks. `With New ...` is not
+        // supported (no New in the interpreter yet).
+        if (context.NEW() != null)
+            throw new NotImplementedException("With New not implemented");
+        var withObject = await expressionExecutor.EvaluateValue(context.implicitCallStmt_InStmt());
+        withStack.Add(withObject);
+        try
+        {
+            if (context.block() is { } block)
+            {
+                var result = await Visit(block);
+                if (result != ControlFlow.Nothing)
+                    return result;
+            }
+        }
+        finally
+        {
+            withStack.RemoveAt(withStack.Count - 1);
+        }
+        return ControlFlow.Nothing;
     }
 
     public override async Task<ControlFlow> VisitWriteStmt(VB6Parser.WriteStmtContext context)
     {
-        throw new NotImplementedException("Write not implemented");
+        // VB7 M2: Write #n, <output list> — comma-separated values.
+        var fileNumber = AsType<int>(await expressionExecutor.EvaluateValue(context.valueStmt()));
+        var items = await EvaluateOutputList(context.outputList());
+        interpreter.FileIO.Write(fileNumber, items, context);
+        return ControlFlow.Nothing;
+    }
+
+    // Evaluates a Print/Write output list into (value, separator-after)
+    // items. Separators: ';' = no space, ',' = next print zone. A trailing
+    // separator suppresses the newline in Print #. Spc(n) becomes n spaces;
+    // Tab(n) becomes a column-position item.
+    private async Task<List<VBFileIO.OutputItem>> EvaluateOutputList(VB6Parser.OutputListContext? outputList)
+    {
+        var items = new List<VBFileIO.OutputItem>();
+        if (outputList == null)
+            return items;
+        var expressions = outputList.outputList_Expression();
+        var separators = new List<char>();
+        foreach (var child in outputList.children)
+        {
+            if (child is Antlr4.Runtime.Tree.ITerminalNode terminal)
+            {
+                if (terminal.Symbol.Type == VB6Parser.SEMICOLON) separators.Add(';');
+                else if (terminal.Symbol.Type == VB6Parser.COMMA) separators.Add(',');
+            }
+        }
+        for (var i = 0; i < expressions.Length; i++)
+        {
+            var expr = expressions[i];
+            var separatorAfter = i < separators.Count ? separators[i] : '\0';
+            if (expr.SPC() != null)
+            {
+                var count = expr.argsCall() == null ? 0 : AsType<int>((await expressionExecutor.EvaluateCallArgs(expr.argsCall()))[0]);
+                items.Add(new VBFileIO.OutputItem(new Vb6Value(new string(' ', Math.Max(0, count))), separatorAfter, null));
+            }
+            else if (expr.TAB() != null)
+            {
+                var column = expr.argsCall() == null ? 1 : AsType<int>((await expressionExecutor.EvaluateCallArgs(expr.argsCall()))[0]);
+                items.Add(new VBFileIO.OutputItem(new Vb6Value(""), separatorAfter, column));
+            }
+            else
+            {
+                items.Add(new VBFileIO.OutputItem(await expressionExecutor.EvaluateValue(expr.valueStmt()), separatorAfter, null));
+            }
+        }
+        return items;
     }
 
     public override async Task<ControlFlow> VisitICS_B_MemberProcedureCall(VB6Parser.ICS_B_MemberProcedureCallContext context)
     {
-        var value = await expressionExecutor.EvaluateValue(context.implicitCallStmt_InStmt());
+        // VB7 M2: the base object may be absent (`.Method()` inside With).
+        Vb6Value value;
+        if (context.implicitCallStmt_InStmt() is { } baseCall)
+            value = await expressionExecutor.EvaluateValue(baseCall);
+        else if (withStack.Count > 0)
+            value = withStack[^1];
+        else
+            throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                "Method call with no object (no With block is active)");
         var identifier = context.ambiguousIdentifier().GetText() ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Empty method identifier");
         var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
 
