@@ -18,12 +18,27 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
     private readonly BasicInterpreter interpreter;
     private readonly ExecutionEnvironment currentEnv;
 
+    // VB7 M6 phase 2: the class instance the currently executing
+    // procedure runs on (null for module-level procedures), and its
+    // definition. Set by BasicInterpreter.InvokeProcedure; used for `Me`,
+    // for RaiseEvent on the instance, and to allow a class's own methods
+    // to reach its private members.
+    public VBClassInstance? CurrentInstance { get; set; }
+    public VBClassDefinition? CurrentClass { get; set; }
+    // VB7 M6 phase 2: the procedure currently executing (null at module
+    // level). Used so `Set <Name> = ...` inside a Function / Property
+    // Get body assigns its return variable instead of invoking a
+    // same-named Property Set.
+    public VBProcedure? CurrentProcedure { get; set; }
+
     private ExpressionExecutor expressionExecutor
     {
         get
         {
             var executor = new ExpressionExecutor(interpreter, currentEnv);
             executor.WithStack = withStack;
+            executor.CurrentInstance = CurrentInstance;
+            executor.CurrentClass = CurrentClass;
             return executor;
         }
     }
@@ -465,7 +480,7 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         var callArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
         if (interpreter.TryGetProcedure(subName, out var proc))
         {
-            await interpreter.InvokeProcedure(proc, callArgs, expressionExecutor);
+            await interpreter.InvokeProcedure(proc, callArgs, expressionExecutor, CurrentInstance);
             return ControlFlow.Nothing;
         }
         if (await expressionExecutor.EvaluateFunction(subName, callArgs.Select(a => a.Value).ToList()) is { } builtIn)
@@ -492,6 +507,18 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         if (value.Type == Vb6Value.ValueType.Control && value.Value is VBPictureBox pictureBox
             && await VBGraphics.TryExecuteStatement(pictureBox, identifier, context.argsCall(), expressionExecutor, context))
             return default;
+        // VB7 M6 phase 2: `Call obj.Method(...)` on a class instance.
+        if (value.Value is VBClassInstance instance)
+        {
+            await InvokeClassMethodAsStatement(instance, identifier,
+                await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall()));
+            return default;
+        }
+        // VB7 M6 phase 2: a method call on a Nothing object variable is
+        // run-time error 91, as in VB6.
+        if (value.Type == Vb6Value.ValueType.ClassInstance)
+            throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                $"Method '{identifier}' called on a Nothing object variable");
         var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
 
         if (value.Type == Vb6Value.ValueType.CSharpProxyObject)
@@ -681,7 +708,7 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 if (interpreter.PrePass.PropertyLets.TryGetValue(identifier, out var propertyLet))
                 {
                     await interpreter.InvokeProcedure(propertyLet,
-                        new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor);
+                        new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor, CurrentInstance);
                     return ControlFlow.Nothing;
                 }
                 throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Variable " + identifier + " is not declared");
@@ -705,6 +732,13 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 {
                     variable = new Vb6Value(new VBErrObject(interpreter.ErrorState));
                 }
+                // VB7 M6 phase 2: `Me.Member = ...` inside a class method.
+                else if (string.Equals(identifier, "Me", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (CurrentInstance == null)
+                        throw new VBCompileErrorException("Me is only valid inside a class module");
+                    variable = new Vb6Value(CurrentInstance);
+                }
                 else if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, identifier, out variable))
                     throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Can't find variable " + identifier);
             }
@@ -719,6 +753,18 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
 
             if (membersCall.iCS_S_MemberCall().Length != 1)
                 throw new NotImplementedException("Only single member call (single dot) is supported as of now");
+
+            // VB7 M6 phase 2: member assignment on a class instance
+            // (`obj.Prop = v`, `obj.Item(i) = v`, `Me.Prop = v`). A
+            // Nothing instance is run-time error 91, as in VB6.
+            if (variable.Value is VBClassInstance classInstance)
+            {
+                await AssignClassMember(classInstance, membersCall.iCS_S_MemberCall()[0], value, context);
+                return ControlFlow.Nothing;
+            }
+            if (variable.Type == Vb6Value.ValueType.ClassInstance)
+                throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                    $"Member assignment on a Nothing object variable '{identifier}'");
 
             // VB7 M3 phase 1: an indexed member call (`.List(0) = "x"`)
             // parses as a procedure/array call inside the member call.
@@ -835,7 +881,7 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             {
                 var letArgs = await expressionExecutor.EvaluateCallArgsDetailed(procedureOrArrayCall.argsCall(0));
                 letArgs.Add(CallArg.FromValue(value));
-                await interpreter.InvokeProcedure(propertyLet, letArgs, expressionExecutor);
+                await interpreter.InvokeProcedure(propertyLet, letArgs, expressionExecutor, CurrentInstance);
                 return ControlFlow.Nothing;
             }
             var indexes = await expressionExecutor.EvaluateCallArgs(procedureOrArrayCall.argsCall(0));
@@ -1008,6 +1054,20 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         if (!interpreter.PrePass.Events.TryGetValue(eventName, out var evt))
             throw new VBCompileErrorException($"Event '{eventName}' is not defined");
         var callArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
+        // VB7 M6 phase 2: raising an event on a real instance dispatches
+        // to the `<var>_<EventName>` handlers of the client modules
+        // subscribed to this instance (a `Dim WithEvents x As <Class>`
+        // variable holding it). No subscribers is a no-op, as in VB6.
+        if (CurrentInstance != null)
+        {
+            foreach (var (client, varName) in CurrentInstance.SubscriptionsSnapshot())
+            {
+                var handlerName = varName + "_" + evt.Name;
+                if (client.TryGetProcedure(handlerName, out var handler))
+                    await client.InvokeProcedure(handler, callArgs, expressionExecutor);
+            }
+            return ControlFlow.Nothing;
+        }
         foreach (var (varName, _) in interpreter.PrePass.WithEventsVariables)
         {
             var handlerName = varName + "_" + evt.Name;
@@ -1197,17 +1257,26 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
     public override async Task<ControlFlow> VisitSetStmt(VB6Parser.SetStmtContext context)
     {
         // VB7 M2 phase 3b: `Set <Property> = <object>` invokes a Property
-        // Set procedure with the assigned value. `Set` on a plain variable
-        // or a member is still not supported: there are no class instances
-        // to assign yet (see the Property limits in BUILD-LOG.md).
+        // Set procedure with the assigned value.
+        // VB7 M6 phase 2: `Set obj.Member = <object>` on a class instance
+        // invokes the member's Property Set (or assigns a public object
+        // field), and `Set` on a WithEvents variable (un)subscribes the
+        // instance for RaiseEvent dispatch.
         var value = await expressionExecutor.EvaluateValue(context.valueStmt());
         if (context.implicitCallStmt_InStmt().iCS_S_VariableOrProcedureCall() is { } varOrProcCall)
         {
             var identifier = varOrProcCall.ambiguousIdentifier().GetText();
+            // VB7 M6 phase 2: `Set <Name> = ...` inside a Function /
+            // Property Get body assigns the return variable (VB6); it
+            // does not invoke a Property Set of the same name.
+            if (CurrentProcedure is { Kind: VBProcedureKind.Function or VBProcedureKind.PropertyGet }
+                && string.Equals(identifier, CurrentProcedure.Name, StringComparison.OrdinalIgnoreCase)
+                && interpreter.ExecutionContext.TryUpdateVariable(currentEnv, identifier, value))
+                return ControlFlow.Nothing;
             if (interpreter.PrePass.PropertySets.TryGetValue(identifier, out var propertySet))
             {
                 await interpreter.InvokeProcedure(propertySet,
-                    new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor);
+                    new List<CallArg> { CallArg.FromValue(value) }, expressionExecutor, CurrentInstance);
                 return ControlFlow.Nothing;
             }
             // VB7 M4 phase 1: `Set x = <object>` on a plain variable
@@ -1215,8 +1284,14 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             // DotNet.New(...)`). Property Set still takes precedence
             // above; an undeclared name still falls through to the
             // NotImplementedException below.
-            if (interpreter.ExecutionContext.TryUpdateVariable(currentEnv, identifier, value))
+            if (interpreter.ExecutionContext.TryGetVariable(currentEnv, identifier, out var oldValue)
+                && interpreter.ExecutionContext.TryUpdateVariable(currentEnv, identifier, value))
+            {
+                // VB7 M6 phase 2: a WithEvents variable's subscription
+                // follows its value (see BasicInterpreter).
+                interpreter.UpdateWithEventsSubscription(identifier, oldValue, value);
                 return ControlFlow.Nothing;
+            }
         }
         else if (context.implicitCallStmt_InStmt().iCS_S_ProcedureOrArrayCall() is { } procedureOrArrayCall)
         {
@@ -1227,9 +1302,43 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                     ? await expressionExecutor.EvaluateCallArgsDetailed(procedureOrArrayCall.argsCall(0))
                     : new List<CallArg>();
                 setArgs.Add(CallArg.FromValue(value));
-                await interpreter.InvokeProcedure(indexedPropertySet, setArgs, expressionExecutor);
+                await interpreter.InvokeProcedure(indexedPropertySet, setArgs, expressionExecutor, CurrentInstance);
                 return ControlFlow.Nothing;
             }
+        }
+        else if (context.implicitCallStmt_InStmt().iCS_S_MembersCall() is { } membersCall)
+        {
+            // VB7 M6 phase 2: `Set obj.Member = <object>` on a class
+            // instance. The base is a named variable, `Me`, or the With
+            // object; a Nothing instance is run-time error 91.
+            Vb6Value baseValue;
+            if (membersCall.iCS_S_VariableOrProcedureCall() is { } memberBaseCall)
+            {
+                var baseName = memberBaseCall.ambiguousIdentifier().GetText();
+                if (string.Equals(baseName, "Me", StringComparison.OrdinalIgnoreCase))
+                {
+                    if (CurrentInstance == null)
+                        throw new VBCompileErrorException("Me is only valid inside a class module");
+                    baseValue = new Vb6Value(CurrentInstance);
+                }
+                else if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, baseName, out baseValue))
+                    throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Can't find variable " + baseName);
+            }
+            else if (withStack.Count > 0)
+                baseValue = withStack[^1];
+            else
+                throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                    "Member assignment with no object (no With block is active)");
+            if (membersCall.iCS_S_MemberCall().Length != 1)
+                throw new NotImplementedException("Only single member call (single dot) is supported as of now");
+            if (baseValue.Value is VBClassInstance setInstance)
+            {
+                await SetClassMember(setInstance, membersCall.iCS_S_MemberCall()[0], value, context);
+                return ControlFlow.Nothing;
+            }
+            if (baseValue.Type == Vb6Value.ValueType.ClassInstance)
+                throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                    "Member assignment on a Nothing object variable");
         }
         throw new NotImplementedException("Set not implemented");
     }
@@ -1305,16 +1414,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         // registered the variable and allocated its placeholder; at run
         // time there is nothing to do unless it is somehow not defined
         // yet (e.g. inside a procedure body), in which case allocate the
-        // same placeholder. The source type is not resolved (no class
-        // model yet).
+        // same placeholder.
+        // VB7 M6 phase 2: a WithEvents variable of a class type starts as
+        // Nothing (a class instance); any other source type keeps the
+        // EmptyVariant placeholder (its type is not resolved).
         if (context.WITHEVENTS() != null)
         {
             foreach (var subStmt in context.variableListStmt().variableSubStmt())
             {
                 var name = subStmt.ambiguousIdentifier().GetText();
                 if (!interpreter.ExecutionContext.TryGetVariable(currentEnv, name, out _))
-                    interpreter.ExecutionContext.AllocVariable(currentEnv, name,
-                        new Vb6Value(Vb6Value.ValueType.EmptyVariant));
+                {
+                    string? sourceType = subStmt.asTypeClause()?.type().GetText();
+                    var value = sourceType != null && interpreter.PrePass.IsClassTypeName(sourceType)
+                        ? new Vb6Value(Vb6Value.ValueType.ClassInstance)
+                        : new Vb6Value(Vb6Value.ValueType.EmptyVariant);
+                    interpreter.ExecutionContext.AllocVariable(currentEnv, name, value);
+                }
             }
             return default;
         }
@@ -1350,12 +1466,26 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 // PrePass.TryResolveDeclaredType); anything else uses the
                 // existing base-type handling, which still throws for
                 // unknown complex types.
+                // VB7 M6 phase 2: `Dim x As <Class>` starts as Nothing;
+                // `Dim x As New <Class>` creates the instance here (and
+                // runs Class_Initialize). VB6 creates an As New instance
+                // on first use instead; the observable difference is only
+                // Class_Initialize timing.
                 Vb6Value value;
                 if (interpreter.PrePass.TryResolveDeclaredType(subStmt.asTypeClause(), isArray, out var declaredType, out var userType))
                 {
                     value = userType != null
                         ? new Vb6Value(userType.CreateInstance())
                         : dimensions != null ? new Vb6Value(declaredType, dimensions) : new Vb6Value(declaredType);
+                }
+                else if (subStmt.asTypeClause()?.type().complexType() is { } complex
+                    && interpreter.PrePass.IsClassTypeName(complex.GetText()))
+                {
+                    if (isArray)
+                        throw new NotImplementedException($"Arrays of class '{complex.GetText()}' are not supported");
+                    value = subStmt.asTypeClause().NEW() != null
+                        ? new Vb6Value(await interpreter.NewClassInstance(complex.GetText()))
+                        : new Vb6Value(Vb6Value.ValueType.ClassInstance);
                 }
                 else
                 {
@@ -1445,11 +1575,14 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
     {
         // VB7 M2: With <object> ... End With. Member accesses with no base
         // (`.Text`) inside the block resolve against the With object; the
-        // stack also supports nested With blocks. `With New ...` is not
-        // supported (no New in the interpreter yet).
+        // stack also supports nested With blocks.
+        // VB7 M6 phase 2: `With New <Class> ... End With` creates a fresh
+        // instance for the block (the instance is discarded afterwards).
+        Vb6Value withObject;
         if (context.NEW() != null)
-            throw new NotImplementedException("With New not implemented");
-        var withObject = await expressionExecutor.EvaluateValue(context.implicitCallStmt_InStmt());
+            withObject = new Vb6Value(await interpreter.NewClassInstance(context.implicitCallStmt_InStmt().GetText()));
+        else
+            withObject = await expressionExecutor.EvaluateValue(context.implicitCallStmt_InStmt());
         withStack.Add(withObject);
         try
         {
@@ -1536,6 +1669,18 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         if (value.Type == Vb6Value.ValueType.Control && value.Value is VBPictureBox pictureBox
             && await VBGraphics.TryExecuteStatement(pictureBox, identifier, context.argsCall(), expressionExecutor, context))
             return default;
+        // VB7 M6 phase 2: `obj.Method args` on a class instance.
+        if (value.Value is VBClassInstance instance)
+        {
+            await InvokeClassMethodAsStatement(instance, identifier,
+                await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall()));
+            return default;
+        }
+        // VB7 M6 phase 2: a method call on a Nothing object variable is
+        // run-time error 91, as in VB6.
+        if (value.Type == Vb6Value.ValueType.ClassInstance)
+            throw new VBRunTimeException(context, VBStandardError.ObjectVariableOrWithBlockVariableNotSet,
+                $"Method '{identifier}' called on a Nothing object variable");
         var callArgs = await expressionExecutor.EvaluateCallArgs(context.argsCall());
 
         if (value.Type == Vb6Value.ValueType.CSharpProxyObject)
@@ -1552,6 +1697,118 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         return default;
     }
 
+    // VB7 M6 phase 2: invoke a method (Sub, or a Function whose result is
+    // discarded) on a class instance, as a statement (`obj.Method args` /
+    // `Call obj.Method(args)`). A Property Get with arguments is also
+    // allowed as a statement (evaluated, result discarded). A missing or
+    // private member is error 438 (Method or data member not found).
+    private async Task InvokeClassMethodAsStatement(VBClassInstance instance, string memberName, List<CallArg> args)
+    {
+        var allowPrivate = CurrentClass != null && CurrentClass == instance.Definition;
+        var resolvedName = instance.Definition.ResolveMemberName(memberName, interpreter.ExecutionContext.ClassRegistry);
+        if (instance.Definition.PrePass.Procedures.TryGetValue(resolvedName, out var proc)
+            && proc.Kind is VBProcedureKind.Sub or VBProcedureKind.Function
+            && VBClassDefinition.IsReachable(proc.IsPublic, allowPrivate))
+        {
+            await instance.Definition.Owner.InvokeProcedure(proc, args, expressionExecutor, instance);
+            return;
+        }
+        if (instance.Definition.TryGetPropertyGet(resolvedName, out var propGet)
+            && VBClassDefinition.IsReachable(propGet.IsPublic, allowPrivate))
+        {
+            await instance.Definition.Owner.InvokeProcedure(propGet, args, expressionExecutor, instance);
+            return;
+        }
+        throw new VBMethodOrDataMemberNotFoundException(memberName, Vb6Value.ValueType.ClassInstance);
+    }
+
+    // VB7 M6 phase 2: split a member call (`.Name` or `.Name(args)`) into
+    // its name and its detailed (ByRef-capable) arguments.
+    private async Task<(string Name, List<CallArg> Args)> ExtractClassMemberCall(VB6Parser.ICS_S_MemberCallContext memberCall)
+    {
+        if (memberCall.iCS_S_ProcedureOrArrayCall() is { } memberProcCall)
+        {
+            var name = memberProcCall.ambiguousIdentifier().GetText();
+            var args = memberProcCall.argsCall().Length == 1
+                ? await expressionExecutor.EvaluateCallArgsDetailed(memberProcCall.argsCall(0))
+                : new List<CallArg>();
+            return (name, args);
+        }
+        return (memberCall.GetText().TrimStart('.'), new List<CallArg>());
+    }
+
+    // VB7 M6 phase 2: `obj.Member = <value>` on a class instance (a Let
+    // assignment). Object values use Property Set; other values use
+    // Property Let; either kind falls back to the other, then to a public
+    // field. A missing or private member is run-time error 438.
+    private async Task AssignClassMember(VBClassInstance instance, VB6Parser.ICS_S_MemberCallContext memberCall,
+        Vb6Value value, VB6Parser.LetStmtContext context)
+    {
+        var allowPrivate = CurrentClass != null && CurrentClass == instance.Definition;
+        var (memberName, memberArgs) = await ExtractClassMemberCall(memberCall);
+        var resolvedName = instance.Definition.ResolveMemberName(memberName, interpreter.ExecutionContext.ClassRegistry);
+        var owner = instance.Definition.Owner;
+        var isObjectValue = value.Value is VBClassInstance or DotNetObjectProxy
+            || value.Type == Vb6Value.ValueType.CSharpProxyObject;
+        // Object values use Property Set first, other values Property Let
+        // first (VB6); the other kind is tried as a fallback.
+        var first = isObjectValue ? VBProcedureKind.PropertySet : VBProcedureKind.PropertyLet;
+        var second = isObjectValue ? VBProcedureKind.PropertyLet : VBProcedureKind.PropertySet;
+        foreach (var kind in new[] { first, second })
+        {
+            var proc = kind == VBProcedureKind.PropertyLet
+                ? instance.Definition.TryGetPropertyLet(resolvedName, out var let) ? let : null
+                : instance.Definition.TryGetPropertySet(resolvedName, out var set) ? set : null;
+            if (proc != null && VBClassDefinition.IsReachable(proc.IsPublic, allowPrivate))
+            {
+                var procArgs = new List<CallArg>(memberArgs) { CallArg.FromValue(value) };
+                await owner.InvokeProcedure(proc, procArgs, expressionExecutor, instance);
+                return;
+            }
+        }
+        // A public field (not an indexed member).
+        if (memberArgs.Count == 0)
+        {
+            var field = instance.Definition.FindField(memberName);
+            if (field != null && field.IsPublic)
+            {
+                instance.SetField(memberName, value);
+                return;
+            }
+        }
+        throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound,
+            $"Class '{instance.Definition.Name}' has no member '{memberName}'");
+    }
+
+    // VB7 M6 phase 2: `Set obj.Member = <object>` on a class instance.
+    // Requires a Property Set (or a public object field); a Property Let
+    // alone is not enough, as in VB6.
+    private async Task SetClassMember(VBClassInstance instance, VB6Parser.ICS_S_MemberCallContext memberCall,
+        Vb6Value value, VB6Parser.SetStmtContext context)
+    {
+        var allowPrivate = CurrentClass != null && CurrentClass == instance.Definition;
+        var (memberName, memberArgs) = await ExtractClassMemberCall(memberCall);
+        var resolvedName = instance.Definition.ResolveMemberName(memberName, interpreter.ExecutionContext.ClassRegistry);
+        if (instance.Definition.TryGetPropertySet(resolvedName, out var propSet)
+            && VBClassDefinition.IsReachable(propSet.IsPublic, allowPrivate))
+        {
+            var setArgs = new List<CallArg>(memberArgs) { CallArg.FromValue(value) };
+            await instance.Definition.Owner.InvokeProcedure(propSet, setArgs, expressionExecutor, instance);
+            return;
+        }
+        if (memberArgs.Count == 0)
+        {
+            var field = instance.Definition.FindField(memberName);
+            if (field != null && field.IsPublic)
+            {
+                instance.SetField(memberName, value);
+                return;
+            }
+        }
+        throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound,
+            $"Class '{instance.Definition.Name}' has no member '{memberName}'");
+    }
+
     public override async Task<ControlFlow> VisitICS_B_ProcedureCall(VB6Parser.ICS_B_ProcedureCallContext context)
     {
         // VB7 M2 phase 3b: `Foo args` as a statement — previously only
@@ -1563,7 +1820,7 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         var callArgs = await expressionExecutor.EvaluateCallArgsDetailed(context.argsCall());
         if (interpreter.TryGetProcedure(subName, out var proc))
         {
-            await interpreter.InvokeProcedure(proc, callArgs, expressionExecutor);
+            await interpreter.InvokeProcedure(proc, callArgs, expressionExecutor, CurrentInstance);
             return ControlFlow.Nothing;
         }
         if (await expressionExecutor.EvaluateFunction(subName, callArgs.Select(a => a.Value).ToList()) is { } builtIn)

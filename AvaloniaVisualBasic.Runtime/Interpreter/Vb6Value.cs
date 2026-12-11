@@ -80,6 +80,11 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
 
     public Vb6Value(ICSharpProxy proxy) : this(ValueType.CSharpProxyObject, proxy) { }
 
+    // VB7 M6 phase 2: a VB6 class instance (see VBClassInstance). Like a
+    // UDT value it is a reference: copying the Vb6Value copies the
+    // reference, so two variables can hold the same instance.
+    public Vb6Value(VBClassInstance instance) : this(ValueType.ClassInstance, instance) { }
+
     public Vb6Value(Control control) : this(ValueType.Control, control) { }
 
     public Vb6Value(VBColor color) : this(ValueType.Color, color) { }
@@ -120,6 +125,8 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
                 ValueTypePrimitive.Nothing => null,
                 ValueTypePrimitive.EmptyVariant => null,
                 ValueTypePrimitive.CSharpProxyObject => null,
+                // VB7 M6 phase 2: a class-typed variable starts as Nothing.
+                ValueTypePrimitive.ClassInstance => null,
                 ValueTypePrimitive.Null => null,
                 _ => throw new ArgumentOutOfRangeException(nameof(prim), prim, null)
             };
@@ -162,6 +169,8 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
         public static readonly ValueType Nothing = new ValueType(ValueTypePrimitive.Nothing, false);
         public static readonly ValueType EmptyVariant = new ValueType(ValueTypePrimitive.EmptyVariant, false);
         public static readonly ValueType CSharpProxyObject = new ValueType(ValueTypePrimitive.CSharpProxyObject, false);
+        // VB7 M6 phase 2: a VB6 class instance (VBClassInstance).
+        public static readonly ValueType ClassInstance = new ValueType(ValueTypePrimitive.ClassInstance, false);
         public static readonly ValueType Null = new ValueType(ValueTypePrimitive.Null, false);
 
         protected bool Equals(ValueType other) => type.Equals(other.type) && array == other.array;
@@ -202,6 +211,8 @@ public readonly struct Vb6Value : IEquatable<Vb6Value>
         Nothing,
         EmptyVariant,
         CSharpProxyObject,
+        // VB7 M6 phase 2: a VB6 class instance (VBClassInstance).
+        ClassInstance,
         Null
     }
 

@@ -6,6 +6,11 @@ public class ModuleExecutionContext
 
     public ExecutionState State => state;
 
+    // VB7 M6 phase 2: class definitions shared by the interpreters of one
+    // run (see VBClassRegistry). A class module registers itself here
+    // when constructed; modules that use the class resolve it here.
+    public VBClassRegistry ClassRegistry { get; } = new();
+
     public bool TryUpdateVariable(ExecutionEnvironment env, string name, Vb6Value value)
     {
         if (env.TryGetVariableLocation(name, out var loc))

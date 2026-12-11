@@ -29,6 +29,9 @@ public sealed class VBParameter
     public bool IsArray;
     public Vb6Value.ValueType Type = Vb6Value.ValueType.EmptyVariant;
     public VBUserTypeDefinition? UserType;
+    // VB7 M6 phase 2: set when the parameter is declared `As <ClassName>`
+    // (Type is then ClassInstance, defaulting to Nothing).
+    public string? ClassTypeName;
     // `Optional x = <default>`: the default expression, evaluated in the
     // caller's environment when the argument is omitted.
     public VB6Parser.ValueStmtContext? DefaultValueExpr;
@@ -44,6 +47,15 @@ public sealed class VBProcedure
     // ReturnUserType is set instead of ReturnType.
     public Vb6Value.ValueType? ReturnType;
     public VBUserTypeDefinition? ReturnUserType;
+    // VB7 M6 phase 2: set when the return type is a class
+    // (`Function Make() As MyClass`); the return variable then starts as
+    // Nothing. Like ReturnUserType, it is set instead of ReturnType.
+    public string? ReturnClassTypeName;
+    // VB7 M6 phase 2: `Private Sub` / `Private Function` / `Private
+    // Property` in a class module is only callable from inside the class;
+    // members without a visibility keyword default to Public in VB6.
+    // Ignored in standard modules (visibility was already ignored there).
+    public bool IsPublic = true;
     public required VB6Parser.BlockContext? Body;
     public required ExecutionEnvironment CapturedEnv;
 }
@@ -92,6 +104,15 @@ public static class VBProcedureSignature
                     param.Type = declaredType;
                     param.UserType = userType;
                 }
+                // VB7 M6 phase 2: a parameter declared `As <ClassName>`.
+                else if (arg.asTypeClause().type().complexType() is { } paramComplex
+                    && prePass.IsClassTypeName(paramComplex.GetText()))
+                {
+                    if (param.IsArray)
+                        throw new NotImplementedException($"Parameter '{param.Name}': arrays of class instances are not supported");
+                    param.Type = Vb6Value.ValueType.ClassInstance;
+                    param.ClassTypeName = paramComplex.GetText();
+                }
                 else if (arg.asTypeClause().type().complexType() != null)
                     throw new NotImplementedException($"Parameter '{param.Name}': complex type as type not implemented");
                 else
@@ -114,16 +135,20 @@ public static class VBProcedureSignature
     }
 
     // Parse a Function / Property Get As clause into its return type.
-    // Returns (null, null) when there is no As clause (Variant).
-    public static (Vb6Value.ValueType? ReturnType, VBUserTypeDefinition? ReturnUserType) ParseReturnType(
+    // Returns (null, null, null) when there is no As clause (Variant).
+    // VB7 M6 phase 2: a class return type comes back as ReturnClassType.
+    public static (Vb6Value.ValueType? ReturnType, VBUserTypeDefinition? ReturnUserType, string? ReturnClassTypeName) ParseReturnType(
         VB6Parser.AsTypeClauseContext? asTypeClause, PrePass prePass)
     {
         if (asTypeClause == null)
-            return (null, null);
+            return (null, null, null);
         if (prePass.TryResolveDeclaredType(asTypeClause, false, out var declaredType, out var userType))
-            return (declaredType, userType);
+            return (declaredType, userType, null);
+        if (asTypeClause.type().complexType() is { } complex
+            && prePass.IsClassTypeName(complex.GetText()))
+            return (Vb6Value.ValueType.ClassInstance, null, complex.GetText());
         if (asTypeClause.type().complexType() != null)
             throw new NotImplementedException("complex type as return type not implemented");
-        return (PrePass.MapBaseType(asTypeClause.type().baseType()), null);
+        return (PrePass.MapBaseType(asTypeClause.type().baseType()), null, null);
     }
 }
