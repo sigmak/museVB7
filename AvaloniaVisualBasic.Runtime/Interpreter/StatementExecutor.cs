@@ -177,6 +177,7 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
         or VBErrorRaisedException
         or DivideByZeroException
         or IndexOutOfRangeException
+        or ArgumentOutOfRangeException
         or OverflowException
         or FileNotFoundException
         or DirectoryNotFoundException
@@ -199,6 +200,10 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
                 return (11, "Division by zero");
             case IndexOutOfRangeException:
                 return (9, "Subscript out of range");
+            // VB7 M3 phase 1: list-control methods (AddItem/RemoveItem with
+            // a bad index) raise this; VB6 reports error 381.
+            case ArgumentOutOfRangeException:
+                return (381, "Invalid property array index");
             case OverflowException:
                 return (6, "Overflow");
             case FileNotFoundException:
@@ -681,7 +686,23 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             if (membersCall.iCS_S_MemberCall().Length != 1)
                 throw new NotImplementedException("Only single member call (single dot) is supported as of now");
 
-            var memberIdentifier = membersCall.iCS_S_MemberCall()[0].GetText().TrimStart('.') ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null member name");
+            // VB7 M3 phase 1: an indexed member call (`.List(0) = "x"`)
+            // parses as a procedure/array call inside the member call.
+            // Split the name from its arguments here (see ExpressionExecutor).
+            var memberCall = membersCall.iCS_S_MemberCall()[0];
+            List<Vb6Value>? memberArgs = null;
+            string memberIdentifier;
+            if (memberCall.iCS_S_ProcedureOrArrayCall() is { } memberProcCall)
+            {
+                memberIdentifier = memberProcCall.ambiguousIdentifier().GetText();
+                memberArgs = memberProcCall.argsCall().Length == 1
+                    ? await expressionExecutor.EvaluateCallArgs(memberProcCall.argsCall(0))
+                    : new List<Vb6Value>();
+            }
+            else
+            {
+                memberIdentifier = memberCall.GetText().TrimStart('.') ?? throw new VBRunTimeException(context, VBStandardError.ObjectRequired, "Null member name");
+            }
 
             // VB7 M2: Err.Number / Err.Description / Err.Source assignment.
             if (variable.Type == Vb6Value.ValueType.CSharpProxyObject && variable.Value is VBErrObject errObj)
@@ -717,6 +738,26 @@ public partial class StatementExecutor : VB6Visitor<Task<ControlFlow>>
             if (variable.Type != Vb6Value.ValueType.Control ||
                 variable.Value is not Control control)
                 throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Variable {identifier} type {variable.Type} doesn't have member {memberIdentifier}");
+
+            // VB7 M3 phase 1: indexed list assignment (`List1.List(0) = "x"`).
+            if (memberArgs != null)
+            {
+                if (string.Equals(memberIdentifier, "List", StringComparison.OrdinalIgnoreCase)
+                    && control is ItemsControl itemsControl
+                    && memberArgs.Count == 1)
+                {
+                    try
+                    {
+                        AvaloniaMethodsInteroperability.SetListItem(itemsControl, AsType<int>(memberArgs[0]), value.Value?.ToString() ?? "");
+                    }
+                    catch (ArgumentOutOfRangeException)
+                    {
+                        throw new VBRunTimeException(context, VBStandardError.InvalidPropertyArrayIndex);
+                    }
+                    return ControlFlow.Nothing;
+                }
+                throw new VBRunTimeException(context, VBStandardError.MethodOrDataMemberNotFound, $"Variable {identifier} type {variable.Type} doesn't have member {memberIdentifier}");
+            }
 
             var props = VBProperties.PropertiesByName.GetValueOrDefault(memberIdentifier, []);
 

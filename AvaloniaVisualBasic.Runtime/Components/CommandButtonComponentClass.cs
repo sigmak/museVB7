@@ -15,6 +15,8 @@ public class CommandButtonComponentClass : ComponentBaseClass
         FontProperty,
         MousePointerProperty,
         EnabledProperty,
+        DefaultProperty,
+        CancelProperty,
         TabStopProperty,
         TabIndexProperty], [ClickEvent, GotFocusEvent, LostFocusEvent])
     {
@@ -28,6 +30,8 @@ public class CommandButtonComponentClass : ComponentBaseClass
         return new VBCommandButton()
         {
             Content = instance.GetPropertyOrDefault(CaptionProperty),
+            IsDefault = instance.GetPropertyOrDefault(DefaultProperty),
+            IsCancel = instance.GetPropertyOrDefault(CancelProperty),
             [AttachedProperties.BackColorProperty] = instance.GetPropertyOrDefault(BackColorProperty),
             [AttachedProperties.ForeColorProperty] = instance.GetPropertyOrDefault(ForeColorProperty),
             [AttachedProperties.FontProperty] = instance.GetPropertyOrDefault(FontProperty),

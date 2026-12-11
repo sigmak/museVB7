@@ -12,7 +12,7 @@ namespace AvaloniaVisualBasic.Runtime.BuiltinControls;
 public class VBTimer : TemplatedControl
 {
     public static readonly StyledProperty<int> IntervalProperty =
-        AvaloniaProperty.Register<VBLabel, int>(nameof(Interval));
+        AvaloniaProperty.Register<VBTimer, int>(nameof(Interval));
 
     public int Interval
     {

@@ -368,7 +368,23 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             if (membersCall.iCS_S_MemberCall().Length != 1)
                 throw new NotImplementedException("Only single member call (single dot) is supported as of now");
 
-            var memberIdentifier = membersCall.iCS_S_MemberCall()[0].GetText().TrimStart('.') ?? throw new VBRunTimeException(icsContext, VBStandardError.ObjectRequired, "Null member name");
+            // VB7 M3 phase 1: an indexed member call (`.List(0)`) parses as
+            // a procedure/array call inside the member call, not as a plain
+            // member name. Split the name from its arguments here.
+            var memberCall = membersCall.iCS_S_MemberCall()[0];
+            List<Vb6Value>? memberArgs = null;
+            string memberIdentifier;
+            if (memberCall.iCS_S_ProcedureOrArrayCall() is { } memberProcCall)
+            {
+                memberIdentifier = memberProcCall.ambiguousIdentifier().GetText();
+                memberArgs = memberProcCall.argsCall().Length == 1
+                    ? await EvaluateCallArgs(memberProcCall.argsCall(0))
+                    : new List<Vb6Value>();
+            }
+            else
+            {
+                memberIdentifier = memberCall.GetText().TrimStart('.') ?? throw new VBRunTimeException(icsContext, VBStandardError.ObjectRequired, "Null member name");
+            }
 
             // VB7 M2: Err.Number / Err.Description / Err.Source.
             if (variable.Type == Vb6Value.ValueType.CSharpProxyObject && variable.Value is VBErrObject errObj)
@@ -396,6 +412,26 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             if (variable.Type != Vb6Value.ValueType.Control ||
                 variable.Value is not Control control)
                 throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
+
+            // VB7 M3 phase 1: indexed list access (`x = List1.List(0)`).
+            // Anything else with arguments is not a readable member.
+            if (memberArgs != null)
+            {
+                if (string.Equals(memberIdentifier, "List", StringComparison.OrdinalIgnoreCase)
+                    && control is ItemsControl itemsControl
+                    && memberArgs.Count == 1)
+                {
+                    try
+                    {
+                        return new Vb6Value(AvaloniaMethodsInteroperability.GetListItem(itemsControl, AsType<int>(memberArgs[0])));
+                    }
+                    catch (ArgumentOutOfRangeException)
+                    {
+                        throw new VBRunTimeException(icsContext, VBStandardError.InvalidPropertyArrayIndex);
+                    }
+                }
+                throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
+            }
 
             var props = VBProperties.PropertiesByName.GetValueOrDefault(memberIdentifier, []);
 

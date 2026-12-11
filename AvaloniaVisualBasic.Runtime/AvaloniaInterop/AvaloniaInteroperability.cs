@@ -67,6 +67,11 @@ public static class AvaloniaInteroperability
                                     " expected " + typeof(TControl));
             if (val is int && typeof(TProperty).IsEnum)
                 val = Enum.ToObject(typeof(TProperty), val);
+            // VB7 M3 phase 1: VB6 lets you write a Boolean to a
+            // CheckBox/OptionButton Value (`Check1.Value = True`).
+            // VBCheckValue is an enum, so map True/False to Checked/Unchecked.
+            if (val is bool boolVal && typeof(TProperty) == typeof(VBCheckValue))
+                val = boolVal ? VBCheckValue.Checked : VBCheckValue.Unchecked;
             if (val is not TProperty v)
                 throw new Exception("Invalid value type for setting " + Property.Name + ", got " + val?.GetType() +
                                     " expected " + typeof(TProperty));
@@ -97,6 +102,10 @@ public static class AvaloniaInteroperability
 
         Register<VBCheckBox, VBAppearance>(VBProperties.AppearanceProperty, VBCheckBox.AppearanceProperty);
         Register<VBCheckBox, VBCheckValue>(VBProperties.CheckValueProperty, VBCheckBox.ValueProperty);
+        // VB7 M3 phase 1: OptionButton shares the VBCheckValue Value
+        // property; without this, `Option1.Value` failed at run time
+        // (no binding matched the control).
+        Register<VBOptionButton, VBCheckValue>(VBProperties.CheckValueProperty, VBOptionButton.ValueProperty);
 
         Register<VBLabel, string, string?>(VBProperties.CaptionProperty, VBLabel.TextProperty, x => x, x => x ?? "");
         Register<VBCheckBox, string, object?>(VBProperties.CaptionProperty, ContentControl.ContentProperty, x => x, x => x as string ?? "");
@@ -104,6 +113,42 @@ public static class AvaloniaInteroperability
         Register<VBCommandButton, string, object?>(VBProperties.CaptionProperty, ContentControl.ContentProperty, x => x, x => x as string ?? "");
 
         Register<VBTextBox, string, string?>(VBProperties.TextProperty, TextBox.TextProperty, x => x, x => x ?? "");
+        // VB7 M3 phase 1: ComboBox text (the editable part in VB6).
+        Register<VBComboBox, string, string?>(VBProperties.TextProperty, ComboBox.TextProperty, x => x, x => x ?? "");
+
+        // VB7 M3 phase 1: TextBox behaviour properties.
+        Register<VBTextBox, bool>(VBProperties.MultiLineProperty, w => w.AcceptsReturn, (w, v) => w.AcceptsReturn = v);
+        Register<VBTextBox, int>(VBProperties.MaxLengthProperty, w => w.MaxLength, (w, v) => w.MaxLength = v);
+        Register<VBTextBox, string, char>(VBProperties.PasswordCharProperty, TextBox.PasswordCharProperty,
+            s => string.IsNullOrEmpty(s) ? '\0' : s[0],
+            c => c == '\0' ? "" : c.ToString());
+        Register<VBTextBox, int>(VBProperties.SelStartProperty, w => w.SelectionStart, (w, v) => w.SelectionStart = v);
+        Register<VBTextBox, int>(VBProperties.SelLengthProperty,
+            w => Math.Max(0, w.SelectionEnd - w.SelectionStart),
+            (w, v) => w.SelectionEnd = w.SelectionStart + Math.Max(0, v));
+        Register<VBTextBox, string>(VBProperties.SelTextProperty, w => w.SelectedText, (w, v) => w.SelectedText = v);
+        Register<VBTextBox, bool>(VBProperties.LockedProperty, w => w.IsReadOnly, (w, v) => w.IsReadOnly = v);
+
+        // VB7 M3 phase 1: CommandButton Default / Cancel.
+        Register<VBCommandButton, bool>(VBProperties.DefaultProperty, w => w.IsDefault, (w, v) => w.IsDefault = v);
+        Register<VBCommandButton, bool>(VBProperties.CancelProperty, w => w.IsCancel, (w, v) => w.IsCancel = v);
+
+        // VB7 M3 phase 1: Frame caption (HeaderedContentControl.Header).
+        Register<VBFrame, string, object?>(VBProperties.CaptionProperty, HeaderedContentControl.HeaderProperty, x => x, x => x as string ?? "");
+
+        // VB7 M3 phase 1: scroll bar range / step properties. The Avalonia
+        // RangeBase values are double; VB6 uses Integer.
+        Register<VBScrollBar, int, double>(VBProperties.MinProperty, RangeBase.MinimumProperty, x => x, x => (int)x);
+        Register<VBScrollBar, int, double>(VBProperties.MaxProperty, RangeBase.MaximumProperty, x => x, x => (int)x);
+        Register<VBScrollBar, int, double>(VBProperties.SmallChangeProperty, RangeBase.SmallChangeProperty, x => x, x => (int)x);
+        Register<VBScrollBar, int, double>(VBProperties.LargeChangeProperty, RangeBase.LargeChangeProperty, x => x, x => (int)x);
+
+        // VB7 M3 phase 1: ListCount is read-only in VB6; assigning it
+        // throws (a VB6 compile error in real VB6).
+        Register<ComboBox, int>(VBProperties.ListCountProperty, w => w.Items.Count,
+            (_, _) => throw new NotSupportedException("ListCount is read-only"));
+        Register<ListBox, int>(VBProperties.ListCountProperty, w => w.Items.Count,
+            (_, _) => throw new NotSupportedException("ListCount is read-only"));
 
         Register<VBScrollBar, int, double>(VBProperties.ValueProperty, RangeBase.ValueProperty, x => x, x => (int)x);
 
@@ -181,7 +226,19 @@ public static class AvaloniaInteroperability
                 if (!prop.IsValidControl(c))
                     continue;
 
-                value = FromObject(prop.GetUntyped(c));
+                var untyped = prop.GetUntyped(c);
+                // VB7 M3 phase 1: VB6 defines OptionButton.Value as Boolean
+                // (CheckBox.Value is Integer 0/1/2). The interpreter's `If`
+                // requires a Boolean-typed value, so the ubiquitous
+                // `If Option1.Value Then` only works when this reads back
+                // as Boolean.
+                if (c is VBOptionButton && ReferenceEquals(property, VBProperties.CheckValueProperty)
+                    && untyped is VBCheckValue checkValue)
+                {
+                    value = new Vb6Value(checkValue == VBCheckValue.Checked);
+                    return true;
+                }
+                value = FromObject(untyped);
                 return true;
             }
         }
@@ -204,6 +261,10 @@ public static class AvaloniaInteroperability
             return new Vb6Value(d);
         if (untyped is bool b)
             return new Vb6Value(b);
+        // VB7 M3 phase 1: PasswordChar reads back as a one-character
+        // string ("" when masking is off, i.e. '\0').
+        if (untyped is char c)
+            return new Vb6Value(c == '\0' ? "" : c.ToString());
         if (untyped is VBColor col)
             return new Vb6Value(col);
         if (untyped.GetType().IsEnum)
