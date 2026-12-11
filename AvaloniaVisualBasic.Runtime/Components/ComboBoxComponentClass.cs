@@ -1,3 +1,4 @@
+using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -14,12 +15,15 @@ public class ComboBoxComponentClass : ComponentBaseClass
         ForeColorProperty,
         BackColorProperty,
         ListProperty,
+        ListIndexProperty,
+        ListCountProperty,
+        TextProperty,
         LockedProperty,
         MousePointerProperty,
         RightToLeftProperty,
         AppearanceProperty,
         TabStopProperty,
-        TabIndexProperty])
+        TabIndexProperty], [ClickEvent])
     {
     }
 
@@ -28,9 +32,16 @@ public class ComboBoxComponentClass : ComponentBaseClass
 
     protected override Control InstantiateInternal(ComponentInstance instance)
     {
+        // VB7 M3 phase 1: wrap the design-time list in an AvaloniaList so
+        // runtime AddItem/RemoveItem update the visible list (a plain
+        // List<string> does not notify), and apply the design-time
+        // ListIndex / Text.
+        var list = instance.GetPropertyOrDefault(ListProperty);
         return new VBComboBox()
         {
-            ItemsSource = instance.GetPropertyOrDefault(ListProperty),
+            ItemsSource = list is null ? null : new AvaloniaList<string>(list),
+            SelectedIndex = instance.GetPropertyOrDefault(ListIndexProperty),
+            Text = instance.GetPropertyOrDefault(TextProperty),
             [AttachedProperties.BackColorProperty] = instance.GetPropertyOrDefault(BackColorProperty),
             [AttachedProperties.ForeColorProperty] = instance.GetPropertyOrDefault(ForeColorProperty),
             [AttachedProperties.FontProperty] = instance.GetPropertyOrDefault(FontProperty),

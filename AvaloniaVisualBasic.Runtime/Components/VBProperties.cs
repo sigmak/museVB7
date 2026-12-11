@@ -86,6 +86,30 @@ public static class VBProperties
 
     public static PropertyClass<int> ListIndexProperty = new PropertyClass<int>("ListIndex", "Returns/sets selected element index.", PropertyCategory.List, -1);
 
+    // VB7 M3 phase 1: ListCount is read-only in VB6 (number of items in a
+    // ComboBox/ListBox). The binding in AvaloniaInteroperability returns
+    // Items.Count; its setter throws.
+    public static PropertyClass<int> ListCountProperty = new PropertyClass<int>("ListCount", "Returns the number of items in the list portion of a control.", PropertyCategory.List, 0);
+
+    // VB7 M3 phase 1: TextBox properties.
+    public static PropertyClass<bool> MultiLineProperty = new PropertyClass<bool>("MultiLine", "Returns/sets a value that determines whether a TextBox accepts multiple lines of text.", PropertyCategory.Behavior, false);
+
+    public static PropertyClass<int> MaxLengthProperty = new PropertyClass<int>("MaxLength", "Returns/sets the maximum number of characters a TextBox can hold. 0 means no limit.", PropertyCategory.Behavior, 0);
+
+    public static PropertyClass<string> PasswordCharProperty = new PropertyClass<string>("PasswordChar", "Returns/sets the character displayed in place of typed characters. Empty means no masking.", PropertyCategory.Behavior, "");
+
+    public static PropertyClass<int> SelStartProperty = new PropertyClass<int>("SelStart", "Returns/sets the starting point of selected text (0-based).", PropertyCategory.Behavior, 0);
+
+    public static PropertyClass<int> SelLengthProperty = new PropertyClass<int>("SelLength", "Returns/sets the number of selected characters.", PropertyCategory.Behavior, 0);
+
+    public static PropertyClass<string> SelTextProperty = new PropertyClass<string>("SelText", "Returns/sets the selected text.", PropertyCategory.Behavior, "");
+
+    // VB7 M3 phase 1: CommandButton properties (Avalonia Button.IsDefault /
+    // IsCancel give the Enter / Esc behaviour).
+    public static PropertyClass<bool> DefaultProperty = new PropertyClass<bool>("Default", "Returns/sets a value that determines whether a CommandButton is the default button (activated by Enter).", PropertyCategory.Behavior, false);
+
+    public static PropertyClass<bool> CancelProperty = new PropertyClass<bool>("Cancel", "Returns/sets a value that determines whether a CommandButton is the cancel button (activated by Esc).", PropertyCategory.Behavior, false);
+
     public static PropertyClass<int> LargeChangeProperty = new PropertyClass<int>("LargeChange", "Returns/sets amount of change to Value property in a scroll bar when user clicks the scroll bar area.", PropertyCategory.Behavior, 1);
 
     public static PropertyClass<int> SmallChangeProperty = new PropertyClass<int>("SmallChange", "Returns/sets amount of change to Value property in a scroll bar when user clicks a scroll arrow.", PropertyCategory.Behavior, 1);

@@ -1,10 +1,18 @@
 using System;
+using System.Collections;
 using System.Collections.Generic;
 using Avalonia.Controls;
 using AvaloniaVisualBasic.Runtime.Interpreter;
 
 namespace AvaloniaVisualBasic.Runtime.AvaloniaInterop;
 
+// VB7 M3 phase 1: VB6 methods on list controls (ComboBox / ListBox).
+//
+// The list a .frm file loads is set as ItemsSource, and Avalonia throws
+// InvalidOperationException if you mutate Items while ItemsSource is in
+// use — so every method below operates on the ItemsSource list when one
+// is set, and on Items otherwise. Items are stored as strings, as in
+// VB6 (AddItem converts its argument with the VB6 string conversion).
 public static class AvaloniaMethodsInteroperability
 {
     public static Vb6Value Call(this Control c, string method, IReadOnlyList<Vb6Value> args)
@@ -13,16 +21,97 @@ public static class AvaloniaMethodsInteroperability
         {
             if (method.Equals("additem", StringComparison.OrdinalIgnoreCase))
             {
-                itemsControl.Items.Add(args[0].Value);
+                AddItem(itemsControl, args);
+                return Vb6Value.Nothing;
+            }
+            else if (method.Equals("removeitem", StringComparison.OrdinalIgnoreCase))
+            {
+                RemoveItem(itemsControl, args);
                 return Vb6Value.Nothing;
             }
             else if (method.Equals("clear", StringComparison.OrdinalIgnoreCase))
             {
-                itemsControl.Items.Clear();
+                GetItemsList(itemsControl).Clear();
                 return Vb6Value.Nothing;
             }
         }
 
         throw new Exception($"Unknown method {method} on {c}");
+    }
+
+    // The mutable list behind an ItemsControl: its ItemsSource when one is
+    // set (the .frm-loaded case), Items otherwise.
+    public static IList GetItemsList(ItemsControl control)
+    {
+        if (control.ItemsSource is IList sourceList)
+            return sourceList;
+        return control.Items;
+    }
+
+    public static int GetItemsCount(ItemsControl control) => GetItemsList(control).Count;
+
+    private static void AddItem(ItemsControl control, IReadOnlyList<Vb6Value> args)
+    {
+        if (args.Count == 0)
+            throw new ArgumentException("AddItem requires an item argument");
+        var item = args[0].Value?.ToString() ?? "";
+        var items = GetItemsList(control);
+        if (args.Count > 1)
+        {
+            var index = ToIndex(args[1]);
+            if (index < 0 || index > items.Count)
+                throw new ArgumentOutOfRangeException(nameof(args),
+                    "Invalid property array index (VB6 run-time error 381)");
+            items.Insert(index, item);
+        }
+        else
+        {
+            items.Add(item);
+        }
+    }
+
+    private static void RemoveItem(ItemsControl control, IReadOnlyList<Vb6Value> args)
+    {
+        if (args.Count == 0)
+            throw new ArgumentException("RemoveItem requires an index argument");
+        var items = GetItemsList(control);
+        var index = ToIndex(args[0]);
+        if (index < 0 || index >= items.Count)
+            throw new ArgumentOutOfRangeException(nameof(args),
+                "Invalid property array index (VB6 run-time error 381)");
+        items.RemoveAt(index);
+    }
+
+    // VB6 `List(i)` read: `x = List1.List(0)`.
+    public static string GetListItem(ItemsControl control, int index)
+    {
+        var items = GetItemsList(control);
+        if (index < 0 || index >= items.Count)
+            throw new ArgumentOutOfRangeException(nameof(index),
+                "Invalid property array index (VB6 run-time error 381)");
+        return items[index]?.ToString() ?? "";
+    }
+
+    // VB6 `List(i)` write: `List1.List(0) = "x"`.
+    public static void SetListItem(ItemsControl control, int index, string value)
+    {
+        var items = GetItemsList(control);
+        if (index < 0 || index >= items.Count)
+            throw new ArgumentOutOfRangeException(nameof(index),
+                "Invalid property array index (VB6 run-time error 381)");
+        items[index] = value;
+    }
+
+    private static int ToIndex(Vb6Value value)
+    {
+        return value.Value switch
+        {
+            int i => i,
+            double d => (int)d,
+            float f => (int)f,
+            long l => (int)l,
+            string s when int.TryParse(s, out var parsed) => parsed,
+            _ => throw new ArgumentException("List index must be an Integer"),
+        };
     }
 }

@@ -123,7 +123,10 @@ public static class VBColorExtensions
         if (color.Type == VBColor.ColorType.Raw)
             return new SolidColorBrush(new Color(0xFF, color.R, color.G, color.B));
 
-        return (IBrush)(Application.Current!.FindResource(GetKey(color.SystemColor)) ?? Brushes.DeepPink);
+        // VB7 M3 phase 1: Application.Current is null in headless contexts
+        // (unit tests instantiating controls); fall back the same way as
+        // for a missing resource key instead of throwing.
+        return (IBrush)(Application.Current?.FindResource(GetKey(color.SystemColor)) ?? Brushes.DeepPink);
     }
 
     public static SystemResourceKey GetKey(this VbSystemColor color)

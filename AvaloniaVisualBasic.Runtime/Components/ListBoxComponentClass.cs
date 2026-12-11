@@ -1,3 +1,4 @@
+using Avalonia.Collections;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -14,6 +15,8 @@ public class ListBoxComponentClass : ComponentBaseClass
         ForeColorProperty,
         BackColorProperty,
         ListProperty,
+        ListIndexProperty,
+        ListCountProperty,
         LockedProperty,
         MousePointerProperty,
         RightToLeftProperty,
@@ -28,9 +31,13 @@ public class ListBoxComponentClass : ComponentBaseClass
 
     protected override Control InstantiateInternal(ComponentInstance instance)
     {
+        // VB7 M3 phase 1: see ComboBoxComponentClass — observable list so
+        // runtime AddItem/RemoveItem update the visible list.
+        var list = instance.GetPropertyOrDefault(ListProperty);
         return new VBListBox()
         {
-            ItemsSource = instance.GetPropertyOrDefault(ListProperty),
+            ItemsSource = list is null ? null : new AvaloniaList<string>(list),
+            SelectedIndex = instance.GetPropertyOrDefault(ListIndexProperty),
             [AttachedProperties.BackColorProperty] = instance.GetPropertyOrDefault(BackColorProperty),
             [AttachedProperties.ForeColorProperty] = instance.GetPropertyOrDefault(ForeColorProperty),
             [AttachedProperties.FontProperty] = instance.GetPropertyOrDefault(FontProperty),
