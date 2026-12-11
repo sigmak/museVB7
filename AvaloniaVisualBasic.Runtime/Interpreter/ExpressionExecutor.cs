@@ -181,6 +181,15 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
         {
             return Vb6Value.Null;
         }
+        if (literalContext.literal().DATELITERAL() is { } dateliteral)
+        {
+            // VB7 M2: date literals like #1/15/2024# or #3:30:00 PM#.
+            var text = dateliteral.GetText();
+            var dateText = text.Substring(1, text.Length - 2);
+            if (System.DateTime.TryParse(dateText, System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None, out var date))
+                return new Vb6Value(date);
+            throw new NotImplementedException($"Date literal {text} is not supported");
+        }
         if (literalContext.literal().COLORLITERAL() is { } colorliteral)
         {
             VBColor.TryParse(colorliteral.GetText(), out var color);
@@ -272,11 +281,15 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             if (procOrArrayCall.typeHint() != null)
                 throw new NotImplementedException($"typehint not supported");
 
-            if (procOrArrayCall.argsCall().Length != 1)
+            if (procOrArrayCall.argsCall().Length > 1)
                 throw new NotImplementedException($"onyl single argsCall supported");
 
             var name = procOrArrayCall.ambiguousIdentifier().GetText();
-            var args = await EvaluateCallArgs(procOrArrayCall.argsCall(0));
+            // VB7 M2: a call with empty parentheses (e.g. Date(), Now(), Rnd())
+            // has no argsCall context; treat it as a call with no arguments.
+            var args = procOrArrayCall.argsCall().Length == 1
+                ? await EvaluateCallArgs(procOrArrayCall.argsCall(0))
+                : new List<Vb6Value>();
             if (interpreter.ExecutionContext.TryGetVariable(env, name, out var variable))
             {
                 if (!variable.Type.IsArray || variable.Value is not VBArray array)

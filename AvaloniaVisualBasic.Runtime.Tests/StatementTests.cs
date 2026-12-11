@@ -112,4 +112,36 @@ public class StatementTests : BaseVBTestFixture
         await Run(code);
         AssertDebugLog([new Vb6Value(expectedOutput)]);
     }
+
+    // VB7 M2: Const statement (P0 language item)
+    [Test]
+    public async Task Const_DefinesTopLevelConstants()
+    {
+        string code = @"
+            Const PI = 3
+            Const Answer = 40 + 2
+            Debug.Print PI
+            Debug.Print Answer
+        ";
+
+        await Run(code);
+
+        AssertDebugLog([3, 42]);
+    }
+
+    [Test]
+    public async Task Const_InsideSub()
+    {
+        string code = @"
+            Public Sub Test()
+                Const Local = 7
+                Debug.Print Local
+            End Sub
+            Call Test
+        ";
+
+        await Run(code);
+
+        AssertDebugLog([7]);
+    }
 }
