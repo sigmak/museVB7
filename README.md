@@ -1,39 +1,31 @@
 # museVB7
 
-
 vb6 문법에 .net을 지원되는 IDE 툴
-
 
 VB6 문법과 폼 모델을 유지하면서 .NET 10 위에서 동작하는 VB6 호환 IDE입니다. VB.NET이 아닙니다.
 
-
 원본은 BAndysc/AvaloniaVisualBasic6입니다. C#과 Avalonia로 만든 클래식 VB6 IDE와 언어의 재현이며, 이 저장소는 그 포크를 .NET 10으로 옮긴 VB7 프로토타입입니다.
 
-
-## 현재 상태 (M3 2단계 완료)
-
+## 현재 상태 (M5 v0.1 완료)
 
 - .NET 10 단일 타깃 (`net10.0`)
 - Avalonia 11.3.13, Classic.Avalonia 11.3.0.3, Dock 11.3.0.12, CommunityToolkit.Mvvm 8.4.0
 - 빌드: 경고 0개, 오류 0개
-- 테스트: 398/398 통과 (net10.0)
-- Desktop / Standalone(AOT) 퍼블리시 및 스모크 테스트 통과
-- M3 2단계 커밋: `main` `384480a`, `vb7/net10` `a1cc390`
+- 테스트: 448/448 통과 (net10.0)
+- M5 v0.1 커밋: `main` `b5fe109`, `vb7/net10` `b5fe109` (두 브랜치가 같은 커밋을 가리킵니다)
 - M2에서 추가된 것: P0 내장 함수 38개, `Const`, `#날짜#` 리터럴, `On Error GoTo`/`Resume`/`Err`, 파일 입출력, `With`, `While...Wend`, `Erase`/`ReDim Preserve`, `Option Compare`, `Enum`, `Type`, `Like`, `Randomize`, 함수/프로시저 인자 바인딩, `ByRef`/`ByVal`, `ParamArray`, `Property Get/Let/Set`
-- M3에서 추가된 것: ComboBox/ListBox `AddItem`/`RemoveItem`/`ListCount`/`List(i)`/`Text`/`Click`, TextBox `MultiLine`/`MaxLength`/`PasswordChar`/`SelStart`/`SelLength`/`SelText`/`Locked`, CommandButton `Default`/`Cancel`, CheckBox/OptionButton `Value`, Timer `Interval` 수정, ScrollBar `Min`/`Max`/`SmallChange`/`LargeChange`, Frame 실행 중 `Caption`, 메뉴 `Click` 및 실행 중 `Caption`/`Enabled`/`Checked`/`Visible`, PictureBox `Picture`/`LoadPicture`/`AutoSize`/`Cls`/`Line`/`Circle`/`PSet`/`Point`, `RGB()`
-
+- M3에서 추가된 것: ComboBox/ListBox `AddItem`/`RemoveItem`/`ListCount`/`List(i)`/`Text`/`Click`, TextBox `MultiLine`/`MaxLength`/`PasswordChar`/`SelStart`/`SelLength`/`SelText`/`Locked`, CommandButton `Default`/`Cancel`, CheckBox/OptionButton `Value`, Timer `Interval` 수정, ScrollBar `Min`/`Max`/`SmallChange`/`LargeChange`, Frame 실행 중 `Caption`, 메뉴 `Click` 및 실행 중 `Caption`/`Enabled`/`Checked`/`Visible`, PictureBox `Picture`/`LoadPicture`/`AutoSize`/`Cls`/`Line`/`Circle`/`PSet`/`Point`, `RGB()`, DataGrid `DataSource`/`Row`/`Col`/`Text`/`AddItem`/`RemoveItem`/`Clear`/`Refresh`/`Click` (`MSDataGridLib.DataGrid` 이름도 지원)
+- M4에서 추가된 것: .NET 다리 v0.1 — `DotNet.Call` (정적 메서드 호출, `Declare` 대체), `DotNet.New`/`DotNet.Invoke` (.NET 객체 생성·호출, `list.Add "x"`처럼 직접 사용 가능), `DotNet.JsonSerialize`/`JsonDeserialize`, `DotNet.HttpGet`. 쓸 수 있는 범위는 `System.*`로 제한하고, .NET 오류는 VB6 `Err` 번호로 바꿔서 넘깁니다 (없는 파일 53번, HTTP 실패 440번)
+- M5에서 추가된 것: 회귀 코퍼스 샘플 10개 (`examples/` — 계산기, 메모장, 할 일 목록, 시계, 파일 복사, JSON 읽기, HTTP GET, 배열 정렬, `On Error` 샘플, 폼 이동), 릴리스 노트 `RELEASE-v0.1.md`
 
 ## 기능
-
 
 - Visual Designer
 - Save and load projects in VB6-compatible format
 - Run projects
 - VB6 language support (limited)
 
-
 ## 빌드 (Windows, Visual Studio 2026 Community)
-
 
 .NET 10 SDK가 필요합니다. Visual Studio 2026 Community를 설치하세요.
 
@@ -42,31 +34,26 @@ dotnet build AvaloniaVisualBasic.Desktop/AvaloniaVisualBasic.Desktop.csproj
 dotnet test AvaloniaVisualBasic.Runtime.Tests/AvaloniaVisualBasic.Runtime.Tests.csproj
 ```
 
-
-퍼블리시:
+퍼블리시 (출력 폴더는 먼저 비우세요 — publish는 오래된 파일을 지우지 않습니다):
 
 ```
 dotnet publish AvaloniaVisualBasic.Desktop -f net10.0 -o bin/
-dotnet publish AvaloniaVisualBasic.Standalone -f net10.0 -o bin/standalone/
+dotnet publish AvaloniaVisualBasic.Standalone -f net10.0 -o bin/standalone/ -p:PublishAot=false
 ```
-
 
 Windows 전용 솔루션으로 빌드할 수도 있습니다: `AvaloniaVisualBasic.Windows.sln`
 
-ANTLR 관련: 파서 생성 파일 6개가 `AvaloniaVisualBasic.Runtime/Interpreter/Grammar/Generated/`에 저장소에 포함되어 있고, `Antlr4BuildTasks`는 제거했습니다. 그래서 빌드에 Java나 ANTLR jar가 필요 없습니다.
- `VB6.g4`를 바꾸면 Linux에서 다시 생성해 `Generated/`에 넣어 주세요.
+**Standalone은 AOT를 끄고 퍼블리시하세요** (`-p:PublishAot=false`). 기본값(`PublishAot=true`)은 v0.1에서 실패합니다. M4의 .NET 다리가 리플렉션을 쓰는데, 트리밍 분석 오류(IL2070/IL2075)가 AOT 컴파일을 중단시키기 때문입니다. AOT는 v0.1 필수 조건이 아닙니다. Linux VM에서 측정한 산출물: Desktop `bin/` 139 MB, Standalone(no-AOT) `bin/standalone/` 108 MB.
 
+ANTLR 관련: 파서 생성 파일 6개가 `AvaloniaVisualBasic.Runtime/Interpreter/Grammar/Generated/`에 저장소에 포함되어 있고, `Antlr4BuildTasks`는 제거했습니다. 그래서 빌드에 Java나 ANTLR jar가 필요 없습니다. `VB6.g4`를 바꾸면 Linux에서 다시 생성해 `Generated/`에 넣어 주세요.
 
 ## 다음 단계
 
-
 - M2 남은 것: `Event`, 클래스/`Implements`
-- M3 남은 것: 새 컨트롤 하나 (DataGrid 권장)
-- M4: .NET 연동 다리 (`DotNet.Call` 등)
-
+- M4 남은 것: `ref`/`out` 인자, 제네릭 메서드, `HttpPost` 등
+- Windows v0.1 릴리스 검증: Windows + VS 2026에서 빌드, 테스트 448/448, `win-x64` self-contained 퍼블리시(Desktop + Standalone no-AOT), 샘플 10개 IDE에서 직접 실행 (특히 타이머 틱, 실제 HTTP, 폼 이동), 릴리스 zip 만들기
 
 ## 출처와 권리
-
 
 - 원본: AvaloniaVisualBasic6 (MIT)
 - Visual Basic 이름, 아이콘, 그래픽 권리는 Microsoft Corporation에 있습니다.
