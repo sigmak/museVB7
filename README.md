@@ -10,17 +10,18 @@ VB6 문법과 폼 모델을 유지하면서 .NET 10 위에서 동작하는 VB6 �
 원본은 BAndysc/AvaloniaVisualBasic6입니다. C#과 Avalonia로 만든 클래식 VB6 IDE와 언어의 재현이며, 이 저장소는 그 포크를 .NET 10으로 옮긴 VB7 프로토타입입니다.
 
 
-## 현재 상태 (M3 2단계 완료)
+## 현재 상태 (M4 1단계 완료)
 
 
 - .NET 10 단일 타깃 (`net10.0`)
 - Avalonia 11.3.13, Classic.Avalonia 11.3.0.3, Dock 11.3.0.12, CommunityToolkit.Mvvm 8.4.0
 - 빌드: 경고 0개, 오류 0개
-- 테스트: 398/398 통과 (net10.0)
+- 테스트: 428/428 통과 (net10.0)
 - Desktop / Standalone(AOT) 퍼블리시 및 스모크 테스트 통과
-- M3 2단계 커밋: `main` `384480a`, `vb7/net10` `a1cc390`
+- M4 1단계 커밋: `main` `0b52830`, `vb7/net10` `0b52830` (두 브랜치가 같은 커밋을 가리킵니다)
 - M2에서 추가된 것: P0 내장 함수 38개, `Const`, `#날짜#` 리터럴, `On Error GoTo`/`Resume`/`Err`, 파일 입출력, `With`, `While...Wend`, `Erase`/`ReDim Preserve`, `Option Compare`, `Enum`, `Type`, `Like`, `Randomize`, 함수/프로시저 인자 바인딩, `ByRef`/`ByVal`, `ParamArray`, `Property Get/Let/Set`
-- M3에서 추가된 것: ComboBox/ListBox `AddItem`/`RemoveItem`/`ListCount`/`List(i)`/`Text`/`Click`, TextBox `MultiLine`/`MaxLength`/`PasswordChar`/`SelStart`/`SelLength`/`SelText`/`Locked`, CommandButton `Default`/`Cancel`, CheckBox/OptionButton `Value`, Timer `Interval` 수정, ScrollBar `Min`/`Max`/`SmallChange`/`LargeChange`, Frame 실행 중 `Caption`, 메뉴 `Click` 및 실행 중 `Caption`/`Enabled`/`Checked`/`Visible`, PictureBox `Picture`/`LoadPicture`/`AutoSize`/`Cls`/`Line`/`Circle`/`PSet`/`Point`, `RGB()`
+- M3에서 추가된 것: ComboBox/ListBox `AddItem`/`RemoveItem`/`ListCount`/`List(i)`/`Text`/`Click`, TextBox `MultiLine`/`MaxLength`/`PasswordChar`/`SelStart`/`SelLength`/`SelText`/`Locked`, CommandButton `Default`/`Cancel`, CheckBox/OptionButton `Value`, Timer `Interval` 수정, ScrollBar `Min`/`Max`/`SmallChange`/`LargeChange`, Frame 실행 중 `Caption`, 메뉴 `Click` 및 실행 중 `Caption`/`Enabled`/`Checked`/`Visible`, PictureBox `Picture`/`LoadPicture`/`AutoSize`/`Cls`/`Line`/`Circle`/`PSet`/`Point`, `RGB()`, DataGrid `DataSource`/`Row`/`Col`/`Text`/`AddItem`/`RemoveItem`/`Clear`/`Refresh`/`Click` (`MSDataGridLib.DataGrid` 이름도 지원)
+- M4에서 추가된 것: .NET 다리 v0.1 — `DotNet.Call` (정적 메서드 호출, `Declare` 대체), `DotNet.New`/`DotNet.Invoke` (.NET 객체 생성·호출, `list.Add "x"`처럼 직접 사용 가능), `DotNet.JsonSerialize`/`JsonDeserialize`, `DotNet.HttpGet`. 쓸 수 있는 범위는 `System.*`로 제한하고, .NET 오류는 VB6 `Err` 번호로 바꿔서 넘깁니다 (없는 파일 53번, HTTP 실패 440번)
 
 
 ## 기능
@@ -61,8 +62,8 @@ ANTLR 관련: 파서 생성 파일 6개가 `AvaloniaVisualBasic.Runtime/Interpre
 
 
 - M2 남은 것: `Event`, 클래스/`Implements`
-- M3 남은 것: 새 컨트롤 하나 (DataGrid 권장)
-- M4: .NET 연동 다리 (`DotNet.Call` 등)
+- M4 남은 것: `ref`/`out` 인자, 제네릭 메서드, `HttpPost` 등
+- M5 v0.1 릴리스: Desktop + Standalone 퍼블리시, 문서 정리, 샘플 10개 끝까지 돌려보기
 
 
 ## 출처와 권리
