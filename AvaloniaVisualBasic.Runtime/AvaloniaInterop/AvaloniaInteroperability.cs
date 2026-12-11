@@ -220,6 +220,16 @@ public static class AvaloniaInteroperability
 
         Register<ComboBox, int>(VBProperties.ListIndexProperty, SelectingItemsControl.SelectedIndexProperty);
         Register<ListBox, int>(VBProperties.ListIndexProperty, SelectingItemsControl.SelectedIndexProperty);
+
+        // VB7 M3 phase 3: DataGrid current cell / data source. Row/Col
+        // are the VBDataGrid CLR properties (with VB6 error-381 bounds
+        // checks); Text is the current cell value. DataSource accepts a
+        // VB6 array and reads back as Null — the array is copied into
+        // the grid's rows, not kept as a live reference.
+        Register<VBDataGrid, int>(VBProperties.RowProperty, w => w.Row, (w, v) => w.Row = v);
+        Register<VBDataGrid, int>(VBProperties.ColProperty, w => w.Col, (w, v) => w.Col = v);
+        Register<VBDataGrid, string>(VBProperties.TextProperty, w => w.Text, (w, v) => w.Text = v);
+        Register<VBDataGrid, VBArray>(VBProperties.DataSourceProperty, w => null!, (w, v) => w.SetDataSource(v));
     }
 
     private static VBColor ToVbColor(IBrush? brush)

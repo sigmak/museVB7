@@ -15,6 +15,7 @@ public class FormDeserializer
         CheckBoxComponentClass.Instance,
         ComboBoxComponentClass.Instance,
         CommandButtonComponentClass.Instance,
+        DataGridComponentClass.Instance,
         FormComponentClass.Instance,
         FrameComponentClass.Instance,
         HScrollBarComponentClass.Instance,
@@ -38,6 +39,9 @@ public class FormDeserializer
         {
             componentsByTypeNames[component.VBTypeName] = component;
         }
+        // VB7 M3 phase 3: real VB6 .frm files declare the grid as
+        // MSDataGridLib.DataGrid, not VB.DataGrid.
+        componentsByTypeNames["MSDataGridLib.DataGrid"] = DataGridComponentClass.Instance;
     }
 
     public FormDefinition? Deserialize(ProjectDefinition owner, string source, IDeserializeErrorSink errorSink)
