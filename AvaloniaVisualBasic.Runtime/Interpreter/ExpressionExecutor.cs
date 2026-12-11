@@ -5,6 +5,7 @@ using System.Threading.Tasks;
 using Antlr4.Runtime.Tree;
 using Avalonia.Controls;
 using AvaloniaVisualBasic.Runtime.AvaloniaInterop;
+using AvaloniaVisualBasic.Runtime.BuiltinControls;
 using AvaloniaVisualBasic.Runtime.BuiltinTypes;
 using AvaloniaVisualBasic.Runtime.Components;
 
@@ -135,6 +136,20 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
 
     public async Task<List<Vb6Value>> EvaluateCallArgs(VB6Parser.ArgsCallContext? context) =>
         (await EvaluateCallArgsDetailed(context)).Select(a => a.Value).ToList();
+
+    // VB7 M3 phase 2: `Picture1.Point(x, y)` — the coordinate pair is
+    // parsed from the syntax tree (VBGraphics); returns the VB6 colour
+    // Long at that point, or null when the arguments are not a pair.
+    private async Task<int?> TryEvaluatePoint(VB6Parser.ArgsCallContext argsCall,
+        VB6Parser.VsICSContext context, VBPictureBox pictureBox)
+    {
+        var coord = await VBGraphics.TryParsePointArgs(argsCall, this, context);
+        if (coord == null)
+            return null;
+        var x = coord.Relative ? pictureBox.CurrentX + coord.X : coord.X;
+        var y = coord.Relative ? pictureBox.CurrentY + coord.Y : coord.Y;
+        return pictureBox.PointColor(x, y);
+    }
 
     // VB7 M2 phase 3b: evaluate call arguments together with their ByRef
     // target, when the argument can be passed by reference (a plain
@@ -374,16 +389,35 @@ public partial class ExpressionExecutor : VB6Visitor<Task<object?>>
             var memberCall = membersCall.iCS_S_MemberCall()[0];
             List<Vb6Value>? memberArgs = null;
             string memberIdentifier;
-            if (memberCall.iCS_S_ProcedureOrArrayCall() is { } memberProcCall)
+            VB6Parser.ICS_S_ProcedureOrArrayCallContext? memberProcCall = null;
+            if (memberCall.iCS_S_ProcedureOrArrayCall() is { } procCall)
             {
-                memberIdentifier = memberProcCall.ambiguousIdentifier().GetText();
-                memberArgs = memberProcCall.argsCall().Length == 1
-                    ? await EvaluateCallArgs(memberProcCall.argsCall(0))
-                    : new List<Vb6Value>();
+                memberProcCall = procCall;
+                memberIdentifier = procCall.ambiguousIdentifier().GetText();
             }
             else
             {
                 memberIdentifier = memberCall.GetText().TrimStart('.') ?? throw new VBRunTimeException(icsContext, VBStandardError.ObjectRequired, "Null member name");
+            }
+
+            // VB7 M3 phase 2: `Point(x, y)` takes a coordinate pair,
+            // parsed from the syntax tree (see VBGraphics) — normal
+            // argument evaluation cannot express a `(x, y)` pair.
+            if (memberProcCall != null
+                && string.Equals(memberIdentifier, "point", StringComparison.OrdinalIgnoreCase)
+                && variable.Value is VBPictureBox pictureBox)
+            {
+                if (memberProcCall.argsCall().Length == 1
+                    && await TryEvaluatePoint(memberProcCall.argsCall(0), icsContext, pictureBox) is { } pointColor)
+                    return new Vb6Value(pointColor);
+                throw new VBMethodOrDataMemberNotFoundException(memberIdentifier, variable.Type);
+            }
+
+            if (memberProcCall != null)
+            {
+                memberArgs = memberProcCall.argsCall().Length == 1
+                    ? await EvaluateCallArgs(memberProcCall.argsCall(0))
+                    : new List<Vb6Value>();
             }
 
             // VB7 M2: Err.Number / Err.Description / Err.Source.

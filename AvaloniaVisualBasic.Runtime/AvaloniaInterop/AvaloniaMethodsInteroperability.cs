@@ -2,6 +2,7 @@ using System;
 using System.Collections;
 using System.Collections.Generic;
 using Avalonia.Controls;
+using AvaloniaVisualBasic.Runtime.BuiltinControls;
 using AvaloniaVisualBasic.Runtime.Interpreter;
 
 namespace AvaloniaVisualBasic.Runtime.AvaloniaInterop;
@@ -17,6 +18,16 @@ public static class AvaloniaMethodsInteroperability
 {
     public static Vb6Value Call(this Control c, string method, IReadOnlyList<Vb6Value> args)
     {
+        // VB7 M3 phase 2: `Cls` clears a PictureBox's drawn graphics.
+        // (Line/Circle/PSet need coordinate pairs from the syntax tree
+        // and are intercepted in StatementExecutor via VBGraphics.)
+        if (c is VBPictureBox pictureBox
+            && method.Equals("cls", StringComparison.OrdinalIgnoreCase))
+        {
+            pictureBox.ClearGraphics();
+            return Vb6Value.Nothing;
+        }
+
         if (c is ItemsControl itemsControl)
         {
             if (method.Equals("additem", StringComparison.OrdinalIgnoreCase))

@@ -831,8 +831,33 @@ public class VB6BuiltIns
             // VB7 M2: sequential file I/O functions
             "eof" => Eof(args),
             "freefile" => FreeFile(args),
+            // VB7 M3 phase 2: picture / color helpers
+            "loadpicture" => LoadPicture(args),
+            "rgb" => Rgb(args),
             _ => (Vb6Value?)null
         };
+    }
+
+    // VB7 M3 phase 2: `LoadPicture([filename])` returns a picture object
+    // in VB6. This runtime represents pictures by their file path
+    // (PictureProperty is a string); no argument (or "") means no picture.
+    private static Vb6Value LoadPicture(List<Vb6Value> args)
+    {
+        if (args.Count == 0)
+            return new Vb6Value("");
+        return new Vb6Value(args[0].Value?.ToString() ?? "");
+    }
+
+    // VB7 M3 phase 2: `RGB(red, green, blue)` returns the VB6 color Long
+    // (&HBBGGRR).
+    private static Vb6Value Rgb(List<Vb6Value> args)
+    {
+        if (args.Count != 3)
+            throw new Exception("Error: RGB function requires three args");
+        var r = Convert.ToInt32(ToDouble(args[0])) & 0xFF;
+        var g = Convert.ToInt32(ToDouble(args[1])) & 0xFF;
+        var b = Convert.ToInt32(ToDouble(args[2])) & 0xFF;
+        return r | (g << 8) | (b << 16);
     }
 
     private async Task<Vb6Value> InputBox(List<Vb6Value> args)

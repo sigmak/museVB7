@@ -72,6 +72,42 @@ public static class AvaloniaInteroperability
             // VBCheckValue is an enum, so map True/False to Checked/Unchecked.
             if (val is bool boolVal && typeof(TProperty) == typeof(VBCheckValue))
                 val = boolVal ? VBCheckValue.Checked : VBCheckValue.Unchecked;
+            // VB7 M3 phase 2: VB6 colors are Long values (`BackColor =
+            // vbRed`, `RGB(255, 0, 0)`), while color properties are
+            // VBColor-typed. Coerce integer colors here so assignments
+            // work for BackColor / ForeColor / FillColor alike.
+            if (typeof(TProperty) == typeof(VBColor) && val is not VBColor)
+            {
+                if (val is int intVal)
+                    val = VBColor.FromOle(intVal);
+                else if (val is long longVal)
+                    val = VBColor.FromOle((int)longVal);
+                else if (val is double doubleVal)
+                    val = VBColor.FromOle((int)doubleVal);
+            }
+            // VB7 M3 phase 2: VB6 numbers are Integer/Long, but several
+            // properties are Double (`CurrentX`, `Left`, `Width`, ...).
+            // Coerce numerically instead of rejecting
+            // `Picture1.CurrentX = 42` (and the reverse for int
+            // properties such as `ListIndex`).
+            if (typeof(TProperty) == typeof(double) && val is not double)
+            {
+                if (val is int intVal)
+                    val = (double)intVal;
+                else if (val is long longVal)
+                    val = (double)longVal;
+                else if (val is float floatVal)
+                    val = (double)floatVal;
+            }
+            if (typeof(TProperty) == typeof(int) && val is not int)
+            {
+                if (val is double doubleVal)
+                    val = (int)Math.Round(doubleVal);
+                else if (val is long longVal)
+                    val = (int)longVal;
+                else if (val is float floatVal)
+                    val = (int)Math.Round(floatVal);
+            }
             if (val is not TProperty v)
                 throw new Exception("Invalid value type for setting " + Property.Name + ", got " + val?.GetType() +
                                     " expected " + typeof(TProperty));
@@ -151,6 +187,34 @@ public static class AvaloniaInteroperability
             (_, _) => throw new NotSupportedException("ListCount is read-only"));
 
         Register<VBScrollBar, int, double>(VBProperties.ValueProperty, RangeBase.ValueProperty, x => x, x => (int)x);
+
+        // VB7 M3 phase 2: MenuItem bindings. Enabled / Visible are covered
+        // by the Control-level bindings above; WindowList has no binding
+        // (MDI is not implemented, so it stays design-time only).
+        Register<MenuItem, string, object?>(VBProperties.CaptionProperty, HeaderedItemsControl.HeaderProperty, x => x, x => x as string ?? "");
+        Register<MenuItem, bool>(VBProperties.CheckedProperty, w => w.IsChecked,
+            (w, v) =>
+            {
+                w.IsChecked = v;
+                w.ToggleType = v ? MenuItemToggleType.CheckBox : MenuItemToggleType.None;
+            });
+
+        // VB7 M3 phase 2: PictureBox picture / graphics properties.
+        // Coordinates are pixels, matching Width/Height (not VB6 twips).
+        Register<VBPictureBox, string>(VBProperties.PictureProperty,
+            w => w.PicturePath ?? "",
+            (w, v) => w.SetPicture(string.IsNullOrEmpty(v) ? null : v));
+        Register<VBPictureBox, bool>(VBProperties.AutoSizeProperty, w => w.AutoSize, (w, v) => w.AutoSize = v);
+        Register<VBPictureBox, VBColor>(VBProperties.FillColorProperty, w => w.FillColor, (w, v) => w.FillColor = v);
+        Register<VBPictureBox, FillStyles>(VBProperties.FillStyleProperty, w => w.FillStyle, (w, v) => w.FillStyle = v);
+        Register<VBPictureBox, double>(VBProperties.CurrentXProperty, w => w.CurrentX, (w, v) => w.CurrentX = v);
+        Register<VBPictureBox, double>(VBProperties.CurrentYProperty, w => w.CurrentY, (w, v) => w.CurrentY = v);
+        // ScaleWidth/ScaleHeight are read-only in VB6; assigning them
+        // throws, like ListCount above.
+        Register<VBPictureBox, double>(VBProperties.ScaleWidthProperty, w => w.ScaleWidth,
+            (_, _) => throw new NotSupportedException("ScaleWidth is read-only"));
+        Register<VBPictureBox, double>(VBProperties.ScaleHeightProperty, w => w.ScaleHeight,
+            (_, _) => throw new NotSupportedException("ScaleHeight is read-only"));
 
         Register<VBTimer, int>(VBProperties.IntervalProperty, VBTimer.IntervalProperty);
 

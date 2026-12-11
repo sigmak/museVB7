@@ -72,6 +72,16 @@ public abstract class BaseVBTestFixture
         await vb.Execute();
     }
 
+    // VB7 M3 phase 2: run a module and keep its interpreter, so a test can
+    // invoke a Sub afterwards (e.g. dispatching a control event to
+    // `<name>_Click`).
+    protected async Task<BasicInterpreter> RunAndKeepInterpreter(string code)
+    {
+        var vb = new BasicInterpreter(new MockStdLib(), context, rootEnv, code);
+        await vb.Execute();
+        return vb;
+    }
+
     private class DebugProxy(List<Vb6Value> list) : ICSharpProxy
     {
         private readonly List<Vb6Value> list = list;

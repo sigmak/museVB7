@@ -32,6 +32,12 @@ public class VbFrmFormatDeserializer
                     continue;
                 }
                 line = line.Trim();
+                if (line.Length == 0)
+                {
+                    // Blank lines carry no information; real .frm files
+                    // occasionally have them (e.g. a leading newline).
+                    continue;
+                }
                 if (line.StartsWith("VERSION"))
                 {
                     // Skip version line
@@ -117,6 +123,15 @@ public class VbFrmFormatDeserializer
         {
             return valueText.Substring(1, valueText.Length - 2);
         }
+        else if (IsFrxReference(valueText))
+        {
+            // VB7 M3 phase 2: binary properties (Picture, Icon, ...) are
+            // stored in the companion .frx file as `"Form1.frx":0000`.
+            // The .frx bytes are not available here, so keep the reference
+            // as a string; FormDeserializer skips it instead of failing
+            // the whole form load.
+            return valueText;
+        }
         else if (int.TryParse(valueText, out var intValue))
         {
             return intValue;
@@ -129,5 +144,20 @@ public class VbFrmFormatDeserializer
         {
             throw new FormatException("Unsupported property value format: " + valueText);
         }
+    }
+
+    // `"Form1.frx":0000` — a quoted .frx file name, a colon, and a byte
+    // offset into it.
+    public static bool IsFrxReference(string valueText)
+    {
+        if (!valueText.StartsWith("\""))
+            return false;
+        var closingQuote = valueText.IndexOf('"', 1);
+        if (closingQuote < 0 || closingQuote + 1 >= valueText.Length || valueText[closingQuote + 1] != ':')
+            return false;
+        var fileName = valueText.Substring(1, closingQuote - 1);
+        if (!fileName.EndsWith(".frx", StringComparison.OrdinalIgnoreCase))
+            return false;
+        return int.TryParse(valueText.Substring(closingQuote + 2), out _);
     }
 }

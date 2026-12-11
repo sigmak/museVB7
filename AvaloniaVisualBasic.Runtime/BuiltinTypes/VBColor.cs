@@ -71,6 +71,16 @@ public readonly struct VBColor : IEquatable<VBColor>
         return new VBColor(ColorType.SystemColor, (byte)systemColor, 0, 0);
     }
 
+    // VB7 M3 phase 2: VB6 color Long values are &HBBGGRR (low byte is
+    // Red); system colors are &H80000000 + index (e.g. vbButtonFace).
+    // Used for `BackColor = vbRed`, `RGB()`, and graphics-method colors.
+    public static VBColor FromOle(int oleColor)
+    {
+        if ((oleColor & unchecked((int)0x80000000)) != 0)
+            return FromSystemColor((VbSystemColor)(oleColor & 0xFF));
+        return FromColor((byte)(oleColor & 0xFF), (byte)((oleColor >> 8) & 0xFF), (byte)((oleColor >> 16) & 0xFF));
+    }
+
     public enum ColorType
     {
         Raw = 0,

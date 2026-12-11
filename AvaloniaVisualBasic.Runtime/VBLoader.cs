@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading;
 using System.Threading.Tasks;
@@ -22,15 +23,39 @@ public class VBLoader
         };
         var menu = new Menu();
         DockPanel.SetDock(menu, Avalonia.Controls.Dock.Top);
-        // foreach (var topLevelMenu in TopLevelMenu)
-        // {
-        //     menu.Items.Add(topLevelMenu.Instance.BaseClass.Instantiate(topLevelMenu));
-        // }
+        // VB7 M3 phase 2: top-level menus go into the menu bar; submenu
+        // items are instantiated as part of their parent (from
+        // SubItemsProperty) and must not also appear at the top level.
+        var menuSubItems = new HashSet<ComponentInstance>();
+        foreach (var component in element.Components)
+        {
+            if (component.BaseClass is MenuComponentClass
+                && component.GetPropertyOrDefault(MenuComponentClass.SubItemsProperty) is { } subItems)
+            {
+                foreach (var subItem in subItems)
+                    menuSubItems.Add(subItem);
+            }
+        }
 
         foreach (var component in element.Components)
         {
             if (component.BaseClass is FormComponentClass)
                 continue;
+
+            if (component.BaseClass is MenuComponentClass)
+            {
+                if (menuSubItems.Contains(component))
+                    continue;
+                var menuItem = component.BaseClass.Instantiate(component);
+                menu.Items.Add(menuItem);
+                if (component.GetPropertyOrDefault(VBProperties.NameProperty) is { } menuName)
+                    executionContext.AllocVariable(environment, menuName, new Vb6Value(menuItem));
+                // VB7 M3 phase 2: submenu items are variables too
+                // (`mnuExit.Caption`), like any other control.
+                if (menuItem is MenuItem topItem)
+                    AllocMenuItemVariables(topItem, executionContext, environment);
+                continue;
+            }
 
             var instance = component.BaseClass.Instantiate(component);
             Canvas.SetLeft(instance, component.GetPropertyOrDefault(VBProperties.LeftProperty));
@@ -43,14 +68,27 @@ public class VBLoader
                 executionContext.AllocVariable(environment, name, new Vb6Value(instance));
         }
 
-        return new DockPanel()
+        var dockPanel = new DockPanel();
+        // VB7 M3 phase 2: a form without menus gets no (empty) menu bar.
+        if (menu.Items.Count > 0)
+            dockPanel.Children.Add(menu);
+        dockPanel.Children.Add(canvas);
+        return dockPanel;
+    }
+
+    // Allocates a variable for each submenu item (recursively), so VB6
+    // code can read/write them (`mnuExit.Caption = "..."`).
+    private static void AllocMenuItemVariables(MenuItem item,
+        ModuleExecutionContext executionContext, ExecutionEnvironment environment)
+    {
+        foreach (var child in item.Items)
         {
-            Children =
-            {
-                menu,
-                canvas
-            }
-        };
+            if (child is not MenuItem childItem)
+                continue;
+            if (BuiltinControls.VBProps.GetName(childItem) is { } name)
+                executionContext.AllocVariable(environment, name, new Vb6Value(childItem));
+            AllocMenuItemVariables(childItem, executionContext, environment);
+        }
     }
 
     public static Task RunForm(FormDefinition element, CancellationToken token, out VBFormRuntime window)
