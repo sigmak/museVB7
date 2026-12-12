@@ -335,8 +335,52 @@ public class ProjectService : IProjectService
 
         if (requiredNativeFiles.Any(files => files.All(f => !f.Exists)))
         {
-            await windowManager.MessageBox("To Make Project, you need to build standalone runtime first. See the readme for help.", icon: MessageBoxIcon.Information);
-            throw new OperationCanceledException();
+            // VB7: the standalone runtime has not been published yet
+            // (bin/standalone does not exist). Offer to build it now
+            // instead of sending the user to a command prompt.
+            var descriptorForBuild = FindStandaloneDescriptor();
+            var standaloneProjectDir = descriptorForBuild != null
+                ? Path.GetDirectoryName(descriptorForBuild)
+                : null;
+            if (standaloneProjectDir == null)
+            {
+                await windowManager.MessageBox("To Make Project, you need to build standalone runtime first. See the readme for help.", icon: MessageBoxIcon.Information);
+                throw new OperationCanceledException();
+            }
+
+            var answer = await windowManager.MessageBox(
+                "The standalone runtime has not been built yet, so there is no bin/standalone folder.\n\n"
+                + "Build it now? This takes a few minutes, and only happens once.",
+                buttons: MessageBoxButtons.YesNo,
+                icon: MessageBoxIcon.Information);
+            if (answer != MessageBoxResult.Yes)
+                throw new OperationCanceledException();
+
+            var repoDir = Path.GetDirectoryName(standaloneProjectDir)!;
+            var outputDir = Path.Join(repoDir, "bin", "standalone");
+            var csprojForBuild = Path.Join(standaloneProjectDir, "AvaloniaVisualBasic.Standalone.csproj");
+            var (buildExitCode, buildOutput) = await RepublishStandalone(csprojForBuild, outputDir);
+            if (buildExitCode != 0)
+            {
+                var tail = buildOutput.Length > 3000 ? buildOutput[^3000..] : buildOutput;
+                await windowManager.MessageBox(
+                    "Building the standalone runtime failed, so Make was cancelled.\n\n" + tail,
+                    icon: MessageBoxIcon.Warning);
+                throw new OperationCanceledException();
+            }
+
+            // Re-resolve against the freshly published runtime.
+            standaloneDir = FindStandaloneDir(standaloneExeName);
+            requiredNativeFiles = requiredNativeFiles
+                .Select(files => files
+                    .Select(f => new FileInfo(InStandalone(f.Name)))
+                    .ToArray())
+                .ToList();
+            if (requiredNativeFiles.Any(files => files.All(f => !f.Exists)))
+            {
+                await windowManager.MessageBox("To Make Project, you need to build standalone runtime first. See the readme for help.", icon: MessageBoxIcon.Information);
+                throw new OperationCanceledException();
+            }
         }
 
         // VB7 M7 phase 2: if the project reaches System.* types through
