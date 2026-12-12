@@ -6,13 +6,14 @@ VB6 문법과 폼 모델을 유지하면서 .NET 10 위에서 동작하는 VB6 �
 
 원본은 BAndysc/AvaloniaVisualBasic6입니다. C#과 Avalonia로 만든 클래식 VB6 IDE와 언어의 재현이며, 이 저장소는 그 포크를 .NET 10으로 옮긴 VB7 프로토타입입니다.
 
-## 현재 상태 (M7 1단계 완료)
+## 현재 상태 (M7 2단계 완료)
 
 - .NET 10 단일 타깃 (`net10.0`)
 - Avalonia 11.3.13, Classic.Avalonia 11.3.0.3, Dock 11.3.0.12, CommunityToolkit.Mvvm 8.4.0
 - 빌드: 경고 0개, 오류 0개
-- 테스트: 510/510 통과 (net10.0)
-- M7 1단계 커밋: `main` `15b0858`, `vb7/net10` `d78700a`
+- 테스트: 522/522 통과 (net10.0)
+- M7 2단계 커밋: `main` `af4c892`, `vb7/net10` `539536f`
+- M7 2단계에서 추가된 것: Make Project 때 IDE가 프로젝트 코드에서 `DotNet.Call`/`New`/`Invoke`/`CallGeneric`/`JsonDeserialize`의 타입 이름(문자열 리터럴, 제네릭 타입 인자 포함)을 자동으로 찾아, AOT 루트 디스크립터에 없는 타입이 있으면 확인을 받은 뒤 자동으로 추가하고 Standalone을 다시 퍼블리시한 뒤 exe를 만듭니다. 새 타입이 없으면 다시 퍼블리시하지 않습니다. 사용자가 `ILLink.Descriptors.xml`을 직접 고칠 필요가 없습니다 (변수나 문자열 결합으로 만든 타입 이름은 찾을 수 없어 `Err` 429가 날 수 있습니다)
 - M7 1단계에서 추가된 것: Standalone AOT 퍼블리시 복구 — .NET 다리에 트리밍 어노테이션을 달고, 다리가 쓰는 `System.*` 타입을 루트 디스크립터로 보존하고, JSON을 리플렉션 없이 다시 써서 AOT 네이티브 exe가 만들어짐 (Linux 측정 exe 35MB, 기존 단일 파일 87MB 대비 약 60% 감소)
 - M2에서 추가된 것: P0 내장 함수 38개, `Const`, `#날짜#` 리터럴, `On Error GoTo`/`Resume`/`Err`, 파일 입출력, `With`, `While...Wend`, `Erase`/`ReDim Preserve`, `Option Compare`, `Enum`, `Type`, `Like`, `Randomize`, 함수/프로시저 인자 바인딩, `ByRef`/`ByVal`, `ParamArray`, `Property Get/Let/Set`
 - M3에서 추가된 것: ComboBox/ListBox `AddItem`/`RemoveItem`/`ListCount`/`List(i)`/`Text`/`Click`, TextBox `MultiLine`/`MaxLength`/`PasswordChar`/`SelStart`/`SelLength`/`SelText`/`Locked`, CommandButton `Default`/`Cancel`, CheckBox/OptionButton `Value`, Timer `Interval` 수정, ScrollBar `Min`/`Max`/`SmallChange`/`LargeChange`, Frame 실행 중 `Caption`, 메뉴 `Click` 및 실행 중 `Caption`/`Enabled`/`Checked`/`Visible`, PictureBox `Picture`/`LoadPicture`/`AutoSize`/`Cls`/`Line`/`Circle`/`PSet`/`Point`, `RGB()`, DataGrid `DataSource`/`Row`/`Col`/`Text`/`AddItem`/`RemoveItem`/`Clear`/`Refresh`/`Click` (`MSDataGridLib.DataGrid` 이름도 지원)
@@ -47,13 +48,13 @@ dotnet publish AvaloniaVisualBasic.Standalone -f net10.0 -r win-x64 -o bin/stand
 
 Windows 전용 솔루션으로 빌드할 수도 있습니다: `AvaloniaVisualBasic.Windows.sln`
 
-**Standalone은 AOT 기본값으로 퍼블리시하세요.** `-p:PublishAot=false`를 붙이지 마세요. M7 1단계에서 .NET 다리의 트리밍 문제를 해결해서 AOT 네이티브 exe가 만들어집니다 (Linux 측정 exe 35MB). 루트 디스크립터(`AvaloniaVisualBasic.Standalone/ILLink.Descriptors.xml`)에 없는 `System.*` 타입은 트리밍으로 사라져 다리에서 `Err` 429가 나니, 필요한 타입은 거기에 한 줄 추가하세요.
+**Standalone은 AOT 기본값으로 퍼블리시하세요.** `-p:PublishAot=false`를 붙이지 마세요. M7 1단계에서 .NET 다리의 트리밍 문제를 해결해서 AOT 네이티브 exe가 만들어집니다 (Linux 측정 exe 35MB). 루트 디스크립터(`AvaloniaVisualBasic.Standalone/ILLink.Descriptors.xml`)에 없는 `System.*` 타입은 트리밍으로 사라져 다리에서 `Err` 429가 날 수 있는데, Make Project 때 IDE가 코드에서 타입 이름을 찾아 디스크립터에 자동으로 추가하고 Standalone을 다시 퍼블리시하므로 직접 고칠 필요가 없습니다.
 
 ANTLR 관련: 파서 생성 파일 6개가 `AvaloniaVisualBasic.Runtime/Interpreter/Grammar/Generated/`에 저장소에 포함되어 있고, `Antlr4BuildTasks`는 제거했습니다. 그래서 빌드에 Java나 ANTLR jar가 필요 없습니다. `VB6.g4`를 바꾸면 Linux에서 다시 생성해 `Generated/`에 넣어 주세요.
 
 ## 다음 단계
 
-- Windows v0.1 릴리스 검증: Windows + VS 2026에서 빌드, 테스트 510/510, `win-x64` 퍼블리시(Desktop + Standalone AOT), 샘플 10개 IDE에서 직접 실행 (특히 타이머 틱, 실제 HTTP, 폼 이동), 릴리스 zip 만들기
+- Windows v0.1 릴리스 검증: Windows + VS 2026에서 빌드, 테스트 522/522, `win-x64` 퍼블리시(Desktop + Standalone AOT), 목록에 없는 타입을 쓰는 프로젝트로 Make해 IDE 자동 추가·재퍼블리시 확인, 샘플 10개 IDE에서 직접 실행 (특히 타이머 틱, 실제 HTTP, 폼 이동), 릴리스 zip 만들기
 - 남은 작은 제한: `/` 0 나누기가 `Infinity`를 돌려줌 (VB6은 `Err` 11번), 코드에서 `Form.Show`/`Unload` 미구현, `If Check1.Value Then` 형태
 
 ## 출처와 권리
