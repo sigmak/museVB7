@@ -1,8 +1,11 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.IO;
 using System.IO.Compression;
 using System.Linq;
+using System.Runtime.InteropServices;
+using System.Text;
 using System.Threading.Tasks;
 using Avalonia.Platform.Storage;
 using AvaloniaEdit.Utils;
@@ -11,6 +14,7 @@ using AvaloniaVisualBasic.Forms.ViewModels;
 using AvaloniaVisualBasic.IDE;
 using AvaloniaVisualBasic.Runtime.ProjectElements;
 using AvaloniaVisualBasic.Runtime.Serialization;
+using AvaloniaVisualBasic.Runtime.Utils;
 using Classic.CommonControls.Dialogs;
 
 namespace AvaloniaVisualBasic.Projects;
@@ -324,6 +328,13 @@ public class ProjectService : IProjectService
             throw new OperationCanceledException();
         }
 
+        // VB7 M7 phase 2: if the project reaches System.* types through
+        // the DotNet bridge that are not rooted in the Standalone AOT
+        // trimmer descriptor, add them and republish the runtime
+        // automatically — the user should not edit that XML by hand.
+        eventBus.Publish(new ApplyAllUnsavedChangesEvent());
+        await EnsureBridgeTypesRooted(projectDefinition, requiredNativeFiles);
+
         var exeDir = Path.GetDirectoryName(exePath);
         var exeFileName = Path.GetFileNameWithoutExtension(exePath);
 
@@ -357,6 +368,166 @@ public class ProjectService : IProjectService
                 fileName = Path.GetFileName(exePath);
             standaloneFile.CopyTo(Path.Join(exeDir, fileName), true);
         }
+    }
+
+    // VB7 M7 phase 2: scan the project's VB6 code for DotNet bridge
+    // type names; any System.* type not yet rooted in the Standalone
+    // ILLink.Descriptors.xml is added there and the standalone runtime
+    // is republished, so the made exe does not raise Err 429 for it.
+    // No bridge types / all already rooted: Make proceeds untouched.
+    private async Task EnsureBridgeTypesRooted(
+        ProjectDefinition projectDefinition,
+        List<FileInfo[]> requiredNativeFiles)
+    {
+        var typeNames = BridgeTrimRoots.ScanTypeNames(
+            projectDefinition.Forms.Select(f => f.Code));
+        if (typeNames.Count == 0)
+            return;
+
+        var descriptorPath = FindStandaloneDescriptor();
+        if (descriptorPath == null)
+        {
+            await windowManager.MessageBox(
+                "This project uses .NET types through the DotNet bridge:\n"
+                + string.Join("\n", typeNames)
+                + "\n\nThe IDE could not find AvaloniaVisualBasic.Standalone/ILLink.Descriptors.xml "
+                + "near the IDE folder, so it cannot check whether those types are preserved "
+                + "in the standalone runtime. Run the IDE from the repository bin/ folder "
+                + "(with the source tree beside it), or set VB7_STANDALONE_PROJECT_DIR to the "
+                + "AvaloniaVisualBasic.Standalone project folder, then Make again.",
+                icon: MessageBoxIcon.Warning);
+            throw new OperationCanceledException();
+        }
+
+        var originalXml = await File.ReadAllTextAsync(descriptorPath);
+        var merge = BridgeTrimRoots.MergeDescriptor(
+            originalXml, typeNames, BridgeTrimRoots.ResolveAssemblyName);
+
+        if (merge.Unresolved.Count > 0)
+        {
+            await windowManager.MessageBox(
+                "The IDE could not work out which .NET assembly defines these bridge types:\n"
+                + string.Join("\n", merge.Unresolved)
+                + "\n\nCheck the type names in the code, then Make again.",
+                icon: MessageBoxIcon.Warning);
+            throw new OperationCanceledException();
+        }
+        if (merge.Added.Count == 0)
+            return;
+
+        var answer = await windowManager.MessageBox(
+            "This project uses .NET types that are not yet preserved in the standalone runtime:\n"
+            + string.Join("\n", merge.Added)
+            + "\n\nAdd them and rebuild the standalone runtime now? "
+            + "This takes a few minutes, and only happens when a project uses a new type.",
+            buttons: MessageBoxButtons.YesNo,
+            icon: MessageBoxIcon.Information);
+        if (answer != MessageBoxResult.Yes)
+            throw new OperationCanceledException();
+
+        var standaloneExe = requiredNativeFiles
+            .Select(files => files.FirstOrDefault(f => f.Exists))
+            .First(f => f != null && f.Name.StartsWith("AvaloniaVisualBasic.Standalone"))!;
+        var standaloneDir = standaloneExe.Directory!.FullName;
+        var projectDir = Path.GetDirectoryName(descriptorPath)!;
+        var csprojPath = Path.Join(projectDir, "AvaloniaVisualBasic.Standalone.csproj");
+
+        await File.WriteAllTextAsync(descriptorPath, merge.Xml);
+        var (exitCode, output) = await RepublishStandalone(csprojPath, standaloneDir);
+        if (exitCode != 0)
+        {
+            // Roll the descriptor back: leaving the types rooted while
+            // the published runtime does not contain them would make
+            // the next Make skip the rebuild and ship a broken exe.
+            await File.WriteAllTextAsync(descriptorPath, originalXml);
+            var tail = output.Length > 3000 ? output[^3000..] : output;
+            await windowManager.MessageBox(
+                "Rebuilding the standalone runtime failed, so Make was cancelled. "
+                + "The descriptor was left unchanged.\n\n" + tail,
+                icon: MessageBoxIcon.Warning);
+            throw new OperationCanceledException();
+        }
+    }
+
+    // The descriptor source lives in the AvaloniaVisualBasic.Standalone
+    // project folder. The IDE normally runs from <repo>/bin/, so search
+    // upward from the IDE base directory and the working directory for
+    // a sibling AvaloniaVisualBasic.Standalone folder. The
+    // VB7_STANDALONE_PROJECT_DIR environment variable overrides this.
+    private static string? FindStandaloneDescriptor()
+    {
+        var overrideDir = Environment.GetEnvironmentVariable("VB7_STANDALONE_PROJECT_DIR");
+        if (!string.IsNullOrEmpty(overrideDir))
+        {
+            var overridePath = Path.Join(overrideDir, "ILLink.Descriptors.xml");
+            if (File.Exists(overridePath))
+                return overridePath;
+        }
+
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            for (var level = 0; dir != null && level < 8; level++, dir = dir.Parent)
+            {
+                var candidate = Path.Join(dir.FullName,
+                    "AvaloniaVisualBasic.Standalone", "ILLink.Descriptors.xml");
+                if (File.Exists(candidate))
+                    return candidate;
+                if (dir.Name == "AvaloniaVisualBasic.Standalone")
+                {
+                    candidate = Path.Join(dir.FullName, "ILLink.Descriptors.xml");
+                    if (File.Exists(candidate))
+                        return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    private static async Task<(int ExitCode, string Output)> RepublishStandalone(
+        string csprojPath, string standaloneDir)
+    {
+        var rid = RuntimeInformation.RuntimeIdentifier;
+        var startInfo = new ProcessStartInfo
+        {
+            FileName = FindDotNet(),
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        startInfo.ArgumentList.Add("publish");
+        startInfo.ArgumentList.Add(csprojPath);
+        startInfo.ArgumentList.Add("-c");
+        startInfo.ArgumentList.Add("Release");
+        startInfo.ArgumentList.Add("-f");
+        startInfo.ArgumentList.Add("net10.0");
+        startInfo.ArgumentList.Add("-r");
+        startInfo.ArgumentList.Add(rid);
+        startInfo.ArgumentList.Add("-o");
+        startInfo.ArgumentList.Add(standaloneDir);
+
+        using var process = Process.Start(startInfo)
+            ?? throw new InvalidOperationException("Could not start dotnet publish.");
+        var output = new StringBuilder();
+        var stdoutTask = process.StandardOutput.ReadToEndAsync();
+        var stderrTask = process.StandardError.ReadToEndAsync();
+        await process.WaitForExitAsync();
+        output.Append(await stdoutTask);
+        output.Append(await stderrTask);
+        return (process.ExitCode, output.ToString());
+    }
+
+    private static string FindDotNet()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            var programFiles = Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles);
+            var candidate = Path.Join(programFiles, "dotnet", "dotnet.exe");
+            if (File.Exists(candidate))
+                return candidate;
+        }
+        return "dotnet";
     }
 
     public async Task SaveProject(ProjectDefinition project, bool saveAs)
