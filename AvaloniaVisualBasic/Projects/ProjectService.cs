@@ -285,35 +285,46 @@ public class ProjectService : IProjectService
         if (exePath == null)
             throw new OperationCanceledException();
 
+        // VB7: locate the standalone runtime without requiring the user to
+        // copy folders around. Search upward from the IDE's own folder and
+        // the working directory for standalone/ or bin/standalone/ (covers
+        // running from bin/, from VS Debug output, or from the repo root).
+        var standaloneExeName = OperatingSystem.IsWindows()
+            ? "AvaloniaVisualBasic.Standalone.exe"
+            : "AvaloniaVisualBasic.Standalone";
+        var standaloneDir = FindStandaloneDir(standaloneExeName);
+        string InStandalone(string name) =>
+            standaloneDir != null ? Path.Join(standaloneDir, name) : Path.Join("standalone", name);
+
         List<FileInfo[]> requiredNativeFiles;
 
         if (OperatingSystem.IsWindows())
         {
             requiredNativeFiles =
             [
-                [new FileInfo("standalone/av_libglesv2.dll"), new FileInfo("av_libglesv2.dll")],
-                [new FileInfo("standalone/AvaloniaVisualBasic.Standalone.exe")],
-                [new FileInfo("standalone/libHarfBuzzSharp.dll"), new FileInfo("libHarfBuzzSharp.dll")],
-                [new FileInfo("standalone/libSkiaSharp.dll"), new FileInfo("libSkiaSharp.dll")]
+                [new FileInfo(InStandalone("av_libglesv2.dll")), new FileInfo("av_libglesv2.dll")],
+                [new FileInfo(InStandalone("AvaloniaVisualBasic.Standalone.exe"))],
+                [new FileInfo(InStandalone("libHarfBuzzSharp.dll")), new FileInfo("libHarfBuzzSharp.dll")],
+                [new FileInfo(InStandalone("libSkiaSharp.dll")), new FileInfo("libSkiaSharp.dll")]
             ];
         }
         else if (OperatingSystem.IsMacOS())
         {
             requiredNativeFiles =
             [
-                [new FileInfo("standalone/libAvaloniaNative.dylib"), new FileInfo("libAvaloniaNative.dylib")],
-                [new FileInfo("standalone/AvaloniaVisualBasic.Standalone")],
-                [new FileInfo("standalone/libHarfBuzzSharp.dylib"), new FileInfo("libHarfBuzzSharp.dylib")],
-                [new FileInfo("standalone/libSkiaSharp.dylib"), new FileInfo("libSkiaSharp.dylib")]
+                [new FileInfo(InStandalone("libAvaloniaNative.dylib")), new FileInfo("libAvaloniaNative.dylib")],
+                [new FileInfo(InStandalone("AvaloniaVisualBasic.Standalone"))],
+                [new FileInfo(InStandalone("libHarfBuzzSharp.dylib")), new FileInfo("libHarfBuzzSharp.dylib")],
+                [new FileInfo(InStandalone("libSkiaSharp.dylib")), new FileInfo("libSkiaSharp.dylib")]
             ];
         }
         else if (OperatingSystem.IsLinux())
         {
             requiredNativeFiles =
             [
-                [new FileInfo("standalone/AvaloniaVisualBasic.Standalone")],
-                [new FileInfo("standalone/libHarfBuzzSharp.so"), new FileInfo("libHarfBuzzSharp.so")],
-                [new FileInfo("standalone/libSkiaSharp.so"), new FileInfo("libSkiaSharp.so")]
+                [new FileInfo(InStandalone("AvaloniaVisualBasic.Standalone"))],
+                [new FileInfo(InStandalone("libHarfBuzzSharp.so")), new FileInfo("libHarfBuzzSharp.so")],
+                [new FileInfo(InStandalone("libSkiaSharp.so")), new FileInfo("libSkiaSharp.so")]
             ];
         }
         else
@@ -375,6 +386,37 @@ public class ProjectService : IProjectService
     // ILLink.Descriptors.xml is added there and the standalone runtime
     // is republished, so the made exe does not raise Err 429 for it.
     // No bridge types / all already rooted: Make proceeds untouched.
+    // VB7: find the folder containing the standalone runtime exe, searching
+    // upward from the IDE base directory and the working directory. Checks
+    // <dir>/standalone and <dir>/bin/standalone at each level, so Make works
+    // from bin/, from VS Debug output (AvaloniaVisualBasic.Desktop/bin/Debug/
+    // net10.0), and from the repo root without copying folders.
+    private static string? FindStandaloneDir(string standaloneExeName)
+    {
+        var envDir = Environment.GetEnvironmentVariable("VB7_STANDALONE_DIR");
+        if (!string.IsNullOrEmpty(envDir) && File.Exists(Path.Join(envDir, standaloneExeName)))
+            return envDir;
+
+        foreach (var start in new[] { AppContext.BaseDirectory, Directory.GetCurrentDirectory() })
+        {
+            var dir = new DirectoryInfo(start);
+            for (var depth = 0; dir != null && depth < 8; depth++, dir = dir.Parent)
+            {
+                foreach (var candidate in new[]
+                         {
+                             Path.Join(dir.FullName, "standalone"),
+                             Path.Join(dir.FullName, "bin", "standalone")
+                         })
+                {
+                    if (File.Exists(Path.Join(candidate, standaloneExeName)))
+                        return candidate;
+                }
+            }
+        }
+
+        return null;
+    }
+
     private async Task EnsureBridgeTypesRooted(
         ProjectDefinition projectDefinition,
         List<FileInfo[]> requiredNativeFiles)
