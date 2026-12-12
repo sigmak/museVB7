@@ -1,6 +1,7 @@
 namespace VB7.Compiler;
 
-// AST for the VB6 subset of roadmap phase 1 (language core).
+// AST for the VB6 subset of roadmap phases 1-2 (language core +
+// error handling, file I/O, classes, .NET direct calls).
 // The parser (Parser.cs) builds this from the ANTLR parse tree;
 // semantic analysis + code generation (CodeGen.cs) consume it.
 // Anything outside the subset is a compile error, never a silent
@@ -24,11 +25,14 @@ public sealed record VbType(VbTypeKind Kind, string? Name = null, bool IsArray =
     public static readonly VbType String = new(VbTypeKind.String);
     public static readonly VbType Date = new(VbTypeKind.Date);
     public static readonly VbType Void = new(VbTypeKind.Void);
+    public static readonly VbType Object = new(VbTypeKind.Object);
 
     public bool IsNumeric => Kind is VbTypeKind.Byte or VbTypeKind.Integer
         or VbTypeKind.Long or VbTypeKind.Single or VbTypeKind.Double
         or VbTypeKind.Currency;
 }
+
+public enum ModuleKind { Standard, Class, Form }
 
 public sealed record ModuleAst(
     string Name,
@@ -36,9 +40,19 @@ public sealed record ModuleAst(
     List<ConstDecl> Consts,
     List<EnumDecl> Enums,
     List<TypeDecl> Types,
-    List<ProcDecl> Procs);
+    List<ProcDecl> Procs,
+    ModuleKind Kind = ModuleKind.Standard,
+    List<string>? Implements = null,
+    List<EventDecl>? Events = null,
+    bool OptionCompareText = false,
+    int OptionBase = 0,
+    List<(string Name, string ControlType)>? Controls = null);
 
-public sealed record FieldDecl(string Name, VbType Type, List<(Expr? Lower, Expr Upper)>? Bounds, bool IsPublic);
+public sealed record EventDecl(string Name, List<ParamDecl> Params);
+
+public sealed record FieldDecl(
+    string Name, VbType Type, List<(Expr? Lower, Expr Upper)>? Bounds,
+    bool IsPublic, bool WithEvents = false, bool AsNew = false);
 public sealed record ConstDecl(string Name, VbType? Type, Expr Value, bool IsPublic);
 public sealed record EnumDecl(string Name, List<(string Name, Expr? Value)> Members);
 public sealed record TypeDecl(string Name, List<(string Name, VbType Type, List<(Expr? Lower, Expr Upper)>? Bounds)> Fields);
@@ -47,9 +61,12 @@ public sealed record ParamDecl(
     string Name, VbType Type, bool ByRef, bool Optional,
     Expr? Default, bool ParamArray, bool IsArray);
 
+public enum ProcKind { Sub, Function, PropertyGet, PropertyLet, PropertySet }
+
 public sealed record ProcDecl(
     string Name, bool IsFunction, VbType ReturnType,
-    List<ParamDecl> Params, List<Stmt> Body, bool IsPublic);
+    List<ParamDecl> Params, List<Stmt> Body, bool IsPublic,
+    ProcKind Kind = ProcKind.Sub);
 
 // ---- statements -------------------------------------------------------
 public abstract record Stmt;
@@ -71,12 +88,34 @@ public sealed record ReDimStmt(string Name, List<(Expr? Lower, Expr Upper)> Boun
 public sealed record ConstStmt(List<ConstDecl> Decls) : Stmt;
 public sealed record DebugPrintStmt(List<Expr> Args) : Stmt;
 public sealed record EndStmt : Stmt;
+// Phase 2 statements.
+public sealed record LabelStmt(string Name) : Stmt;
+public sealed record GoToStmt(string Label) : Stmt;
+public enum OnErrorMode { GoToLabel, ResumeNext, GoToZero, GoToMinusOne }
+public sealed record OnErrorStmt(OnErrorMode Mode, string? Label) : Stmt;
+public enum ResumeMode { Retry, Next, Label }
+public sealed record ResumeStmt(ResumeMode Mode, string? Label) : Stmt;
+public sealed record ErrorStmt(Expr Number) : Stmt;
+public sealed record SetStmt(Expr Target, Expr Value) : Stmt;
+public sealed record OpenStmt(Expr Path, string Mode, Expr FileNumber) : Stmt;
+public sealed record CloseStmt(List<Expr> FileNumbers) : Stmt; // empty = all
+public sealed record PrintFileStmt(Expr FileNumber, List<(Expr? Value, char Sep)> Items, bool IsWrite) : Stmt;
+public sealed record InputFileStmt(Expr FileNumber, List<Expr> Targets) : Stmt;
+public sealed record LineInputStmt(Expr FileNumber, Expr Target) : Stmt;
+public sealed record ResetStmt : Stmt;
+public sealed record EraseStmt(List<Expr> Targets) : Stmt;
+public sealed record WithStmt(Expr? Target, string? NewType, List<Stmt> Body) : Stmt;
+public sealed record RaiseEventStmt(string Name, List<CallArg> Args) : Stmt;
+public sealed record RandomizeStmt(Expr? Seed) : Stmt;
+public sealed record UnloadStmt(Expr Target) : Stmt;
+public sealed record ImplementsStmt(string Name) : Stmt;
 
 // ---- expressions ------------------------------------------------------
 public abstract record Expr;
 public sealed record LiteralExpr(object? Value, VbType Type, string Raw) : Expr;
 public sealed record NameExpr(string Name) : Expr;
-public sealed record MemberExpr(Expr Target, string Name) : Expr;
+public sealed record MemberExpr(Expr? Target, string Name) : Expr; // null target = With-block .Name
+public sealed record NewExpr(string TypeName) : Expr;
 public sealed record CallExpr(Expr Target, List<CallArg> Args) : Expr;
 public sealed record CallArg(Expr? Value, bool ForceByVal);
 public sealed record BinaryExpr(string Op, Expr Left, Expr Right) : Expr;

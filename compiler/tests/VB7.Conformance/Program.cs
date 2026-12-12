@@ -8,7 +8,7 @@ using VB7.Compiler;
 // and its console output compared with the expected text.
 // Failures are listed, never hidden. Exit code = number of failures.
 
-var cases = Cases.All;
+var cases = Cases.All.Concat(Cases.Phase2).ToList();
 var passed = 0;
 var failures = new List<string>();
 
@@ -16,8 +16,48 @@ foreach (var c in cases)
 {
     try
     {
-        var result = VbCompiler.Compile(c.Source, "CaseModule", "Case_" + c.Name);
-        var output = Run(result.Dll, c.Stdin);
+        var source = c.Source;
+        System.Net.HttpListener? server = null;
+        string? tempDir = null;
+        var oldDir = Environment.CurrentDirectory;
+        try
+        {
+            if (c.Http)
+            {
+                server = StartEchoServer(out var port);
+                source = source.Replace("{PORT}", port.ToString());
+            }
+            if (c.TempDir)
+            {
+                tempDir = Directory.CreateDirectory(
+                    Path.Combine(Path.GetTempPath(), "vb7case-" + Guid.NewGuid().ToString("N"))).FullName;
+                Environment.CurrentDirectory = tempDir;
+            }
+            var inputs = new List<ModuleInput>
+            {
+                new(source, "CaseModule", ModuleKind.Standard),
+            };
+            if (c.Modules is not null) inputs.AddRange(c.Modules);
+            CompileResult result;
+            try
+            {
+                result = VbCompiler.CompileProject(inputs, "Case_" + c.Name);
+            }
+            catch (CompileException ex) when (c.ExpectCompileError is not null)
+            {
+                if (ex.Message.Contains(c.ExpectCompileError))
+                {
+                    passed++;
+                    Console.WriteLine($"PASS {c.Name} (compile error as expected)");
+                    continue;
+                }
+                throw;
+            }
+            // Cases share the runtime assembly: reset file table and
+            // Err between cases (a real program starts clean).
+            VB7.VBFile.CloseAll();
+            VB7.VB.Err.Clear();
+            var output = Run(result.Dll, c.Stdin);
         if (Normalize(output) == Normalize(c.Expected))
         {
             passed++;
@@ -27,6 +67,16 @@ foreach (var c in cases)
         {
             failures.Add(c.Name);
             Console.WriteLine($"FAIL {c.Name}: expected [{Normalize(c.Expected)}] got [{Normalize(output)}]");
+        }
+        }
+        finally
+        {
+            Environment.CurrentDirectory = oldDir;
+            server?.Stop();
+            if (tempDir is not null)
+            {
+                try { Directory.Delete(tempDir, recursive: true); } catch { }
+            }
         }
     }
     catch (Exception ex)
@@ -57,17 +107,20 @@ static string Run(byte[] dll, string? stdin)
             ?? throw new InvalidOperationException("No Main method generated");
 
         var oldOut = Console.Out;
+        var oldErr = Console.Error;
         var oldIn = Console.In;
         var writer = new StringWriter();
         try
         {
             Console.SetOut(writer);
+            Console.SetError(writer);
             if (stdin is not null) Console.SetIn(new StringReader(stdin));
             main.Invoke(null, null);
         }
         finally
         {
             Console.SetOut(oldOut);
+            Console.SetError(oldErr);
             Console.SetIn(oldIn);
         }
         return writer.ToString();
@@ -78,9 +131,38 @@ static string Run(byte[] dll, string? stdin)
     }
 }
 
-public sealed record Case(string Name, string Source, string Expected, string? Stdin = null);
+static System.Net.HttpListener StartEchoServer(out int port)
+{
+    var listener = new System.Net.HttpListener();
+    var probe = new System.Net.Sockets.TcpListener(System.Net.IPAddress.Loopback, 0);
+    probe.Start();
+    port = ((System.Net.IPEndPoint)probe.LocalEndpoint).Port;
+    probe.Stop();
+    listener.Prefixes.Add($"http://127.0.0.1:{port}/");
+    listener.Start();
+    _ = Task.Run(async () =>
+    {
+        while (listener.IsListening)
+        {
+            System.Net.HttpListenerContext context;
+            try { context = await listener.GetContextAsync(); }
+            catch { break; }
+            var body = await new StreamReader(context.Request.InputStream).ReadToEndAsync();
+            var reply = context.Request.HttpMethod == "POST" ? "echo:" + body : "hello-http";
+            var bytes = System.Text.Encoding.UTF8.GetBytes(reply);
+            context.Response.ContentLength64 = bytes.Length;
+            await context.Response.OutputStream.WriteAsync(bytes);
+            context.Response.Close();
+        }
+    });
+    return listener;
+}
 
-public static class Cases
+public sealed record Case(string Name, string Source, string Expected, string? Stdin = null,
+    List<ModuleInput>? Modules = null, bool TempDir = false, bool Http = false,
+    string? ExpectCompileError = null);
+
+public static partial class Cases
 {
     private static Case C(string name, string body, string expected, string? stdin = null) =>
         new(name, "Option Explicit\n\nPublic Sub Main()\n" + body + "\nEnd Sub\n", expected, stdin);
