@@ -46,7 +46,12 @@ public sealed record ModuleAst(
     List<EventDecl>? Events = null,
     bool OptionCompareText = false,
     int OptionBase = 0,
-    List<(string Name, string ControlType)>? Controls = null);
+    List<(string Name, string ControlType)>? Controls = null,
+    // Phase 3: .frm designer tree (FrmModel.cs), shared with the form
+    // designer. Null for .bas/.cls and form code without a designer
+    // section. Controls above is the flattened, de-duplicated view
+    // (control arrays appear once) used for name resolution.
+    FrmDocument? Designer = null);
 
 public sealed record EventDecl(string Name, List<ParamDecl> Params);
 

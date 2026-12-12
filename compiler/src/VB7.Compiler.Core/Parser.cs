@@ -15,6 +15,17 @@ public static class VbParser
     public static ModuleAst ParseModule(string source, string moduleName,
         ModuleKind kindHint = ModuleKind.Standard)
     {
+        // Phase 3: a .frm designer section is parsed by FrmParser into
+        // the shared FrmDocument model; only the code section goes to
+        // the ANTLR grammar (real-world designer properties such as
+        // BeginProperty Font or Object= OCX refs are not code).
+        FrmDocument? designer = null;
+        if (FrmParser.HasDesignerSection(source))
+        {
+            designer = FrmParser.Parse(source);
+            source = designer.Code;
+            if (designer.Root.IsForm) kindHint = ModuleKind.Form;
+        }
         var lexer = new VB6Lexer(new AntlrInputStream(new StringReader(source)));
         var parser = new VB6Parser(new CommonTokenStream(lexer));
         var errors = new List<string>();
@@ -26,7 +37,7 @@ public static class VbParser
         var tree = parser.startRule();
         if (errors.Count > 0)
             throw new CompileException("VB6 parse errors:\n" + string.Join("\n", errors));
-        return new Builder(moduleName, kindHint).Build(tree);
+        return new Builder(moduleName, kindHint, designer).Build(tree);
     }
 
     private sealed class ErrorCollector(List<string> errors)
@@ -70,7 +81,8 @@ public static class VbParser
     private static string Ident(ParserRuleContext node) =>
         node.GetText().Trim('[', ']');
 
-    private sealed class Builder(string moduleName, ModuleKind kindHint)
+    private sealed class Builder(string moduleName, ModuleKind kindHint,
+        FrmDocument? designer = null)
     {
         private readonly List<FieldDecl> _fields = new();
         private readonly List<ConstDecl> _consts = new();
@@ -87,6 +99,15 @@ public static class VbParser
 
         public ModuleAst Build(ParserRuleContext tree)
         {
+            if (designer is not null)
+            {
+                _kind = ModuleKind.Form;
+                _name = designer.Root.Name;
+                var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                foreach (var control in designer.AllControls())
+                    if (seen.Add(control.Name))
+                        _controls.Add((control.Name, control.TypeName));
+            }
             // Header: VERSION 1.0 CLASS marks a class module; a form's
             // control-properties block marks a form and declares controls.
             foreach (var header in Descendants(tree).Where(n => Rule(n) == "ModuleHeader"))
@@ -144,13 +165,15 @@ public static class VbParser
                     case "EventStmt": _events.Add(ParseEvent(child)); break;
                     case "ModuleBlock": ParseModuleBlock(child); break;
                     case "ModuleOption": break;
+                    case "OptionExplicitStmt": break;
                     default:
                         throw new CompileException(
                             $"Unsupported module element '{Rule(child)}': {child.GetText()[..Math.Min(60, child.GetText().Length)]}");
                 }
             }
             return new ModuleAst(_name, _fields, _consts, _enums, _types, _procs,
-                _kind, _implements, _events, _optionCompareText, _optionBase, _controls);
+                _kind, _implements, _events, _optionCompareText, _optionBase, _controls,
+                designer);
         }
 
         private EventDecl ParseEvent(ParserRuleContext node)

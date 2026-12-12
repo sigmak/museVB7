@@ -1,0 +1,452 @@
+using VB7.Compiler;
+using VB7.Designer;
+
+// Roadmap phase 3B acceptance check (headless designer core; the
+// WinForms shell cannot run on Linux, so this verifies everything
+// below the glass):
+//  1. Open every sample .frm in a DesignerSession -> save ->
+//     designer section byte-identical, code verbatim, not dirty.
+//  2. Edit operations via the core API (palette add with unique
+//     naming, move/resize with snap, multi-select, align, z-order,
+//     rename with code update, typed property editing in VB6 value
+//     formats, delete, duplicate, undo/redo, dirty tracking).
+//  3. Edited forms recompile with vb7c's WinForms mode.
+//  4. Handler-stub creation (incl. control arrays) compiles;
+//     existing handlers are detected and not duplicated.
+//  5. Compile-command construction (vb7c .dll/.exe, .vbp discovery).
+// Exit code = number of failures.
+
+var examplesDir = args.Length > 0
+    ? Path.GetFullPath(args[0])
+    : FindExamplesDir();
+
+static string FindExamplesDir()
+{
+    var dir = new DirectoryInfo(AppContext.BaseDirectory);
+    while (dir is not null)
+    {
+        var candidate = Path.Combine(dir.FullName, "fork", "examples");
+        if (Directory.Exists(candidate)) return candidate;
+        dir = dir.Parent;
+    }
+    throw new DirectoryNotFoundException("fork/examples not found above " +
+        AppContext.BaseDirectory);
+}
+
+var failures = 0;
+var checks = 0;
+
+void Check(string name, Action body)
+{
+    checks++;
+    try
+    {
+        body();
+        Console.WriteLine($"PASS {name}");
+    }
+    catch (Exception ex)
+    {
+        failures++;
+        Console.WriteLine($"FAIL {name}: {ex.GetType().Name}: {ex.Message.Split('\n')[0]}");
+    }
+}
+
+static void Assert(bool condition, string what)
+{
+    if (!condition) throw new InvalidOperationException("assert failed: " + what);
+}
+
+static void AssertThrows<T>(Action body, string what) where T : Exception
+{
+    try { body(); }
+    catch (T) { return; }
+    throw new InvalidOperationException("expected " + typeof(T).Name + ": " + what);
+}
+
+void AssertCompilesWinForms(string frmSource, string formName, string what,
+    params ModuleInput[] extraModules)
+{
+    var inputs = new List<ModuleInput>
+        { new(frmSource, formName, ModuleKind.Form) };
+    inputs.AddRange(extraModules);
+    var result = VbCompiler.CompileProject(inputs,
+        "DesignerCheck",
+        new CompileOptions(WinForms: true, StartupForm: formName));
+    Assert(result.Dll.Length > 0, what + " (dll produced)");
+}
+
+// The calculator form calls FormatResult from its .bas module.
+ModuleInput CalcModule() => new(
+    File.ReadAllText(Path.Combine(examplesDir, "01-Calculator", "Calc.bas")),
+    "Calc", ModuleKind.Standard);
+
+// ---- 1. sample round-trip through the designer session ----------------
+var frmFiles = Directory.GetFiles(examplesDir, "*.frm",
+    SearchOption.AllDirectories).OrderBy(f => f).ToList();
+foreach (var frmFile in frmFiles)
+{
+    var label = Path.GetRelativePath(examplesDir, frmFile);
+    Check($"designer-roundtrip {label}", () =>
+    {
+        var session = DesignerSession.Open(frmFile);
+        Assert(!session.IsDirty, "freshly opened form is not dirty");
+        var saved = session.SaveToString();
+        var original = File.ReadAllText(frmFile).Replace("\r\n", "\n");
+        // Designer section byte-identical (samples are VB6-layout);
+        // code section verbatim. Whole-file equality is the strong form.
+        Assert(saved == original,
+            "save reproduces the file byte-for-byte");
+        var reparsed = FrmParser.Parse(saved);
+        Assert(reparsed.Code == session.Document.Code, "code verbatim");
+    });
+}
+
+// ---- 2. edit operations -------------------------------------------------
+Check("palette add: unique VB6 naming + defaults + container parenting", () =>
+{
+    var session = DesignerSession.NewForm();
+    var button = ControlCatalog.FindPaletteItem("CommandButton")!;
+    var first = session.AddControl(button);
+    var second = session.AddControl(button);
+    Assert(first.Name == "Command1" && second.Name == "Command2",
+        $"Command1/Command2 (got {first.Name}/{second.Name})");
+    Assert(first.GetString("Caption") == "Command1", "caption defaults to name");
+    Assert(first.GetInt("Width") == button.DefaultWidth, "default width");
+    Assert(session.PrimarySelection == second, "new control selected");
+    Assert(session.IsDirty, "dirty after add");
+
+    var frame = session.AddControl(
+        ControlCatalog.FindPaletteItem("VB.Frame")!);
+    var inside = session.AddControl(
+        ControlCatalog.FindPaletteItem("Label")!); // frame is selected
+    Assert(inside.Parent == frame, "adds into selected container");
+    Assert(inside.Name == "Label1", "label naming");
+
+    var menu = session.AddControl(ControlCatalog.FindPaletteItem("Menu")!);
+    Assert(menu.Parent == session.Document.Root && menu.Name == "mnu1",
+        "menu at form level");
+    var subMenu = session.AddControl(ControlCatalog.FindPaletteItem("Menu")!);
+    Assert(subMenu.Parent == menu, "submenu nests under selected menu");
+
+    var grid = session.AddControl(ControlCatalog.FindPaletteItem("DataGrid")!);
+    Assert(grid.TypeName == "MSDataGridLib.DataGrid", "datagrid type name");
+    AssertCompilesWinForms(session.SaveToString(), "Form1",
+        "palette-built form compiles");
+});
+
+Check("move/resize with grid snap, multi-select, align", () =>
+{
+    var session = DesignerSession.NewForm();
+    var a = session.AddControl(ControlCatalog.FindPaletteItem("CommandButton")!,
+        left: 240, top: 240);
+    var b = session.AddControl(ControlCatalog.FindPaletteItem("TextBox")!,
+        left: 240, top: 960);
+    session.Select(a);
+    session.Select(b, additive: true);
+    Assert(session.Selection.Count == 2, "multi-select");
+    session.MoveSelection(130, 55); // snaps primary (b) to grid
+    var boundsB = session.GetBounds(b);
+    Assert(boundsB.Left % 120 == 0 && boundsB.Top % 120 == 0,
+        $"snapped to 120-twips grid (got {boundsB.Left},{boundsB.Top})");
+    var boundsA = session.GetBounds(a);
+    Assert(boundsB.Top - boundsA.Top == 720,
+        "relative layout kept in multi-move");
+
+    session.SetBounds(a, 100, 100, 1000, 300);
+    var resized = session.GetBounds(a);
+    Assert(resized.Left == 120 && resized.Width == 960,
+        $"resize snaps (got {resized})");
+    session.SetBounds(a, 120, 120, 10, 10);
+    Assert(session.GetBounds(a).Width == 120, "minimum size is one grid step");
+
+    session.Select(a);
+    session.Select(b, additive: true); // b is anchor
+    session.AlignSelection(DesignerSession.Alignment.Left);
+    Assert(session.GetBounds(a).Left == session.GetBounds(b).Left,
+        "align lefts to primary");
+
+    session.SnapEnabled = false;
+    session.Select(a);
+    session.MoveSelection(37, 0);
+    Assert(session.GetBounds(a).Left % 120 != 0, "snap off moves freely");
+});
+
+Check("z-order, delete, duplicate, undo/redo, dirty tracking", () =>
+{
+    var session = DesignerSession.NewForm();
+    var item = ControlCatalog.FindPaletteItem("Label")!;
+    var first = session.AddControl(item);
+    var second = session.AddControl(item);
+    // .frm order is back-to-front: last child is frontmost.
+    Assert(session.Document.Root.Children[^1] == second,
+        "new control is frontmost");
+    session.SendToBack(second);
+    Assert(session.Document.Root.Children[0] == second, "send to back");
+    session.BringToFront(second);
+    Assert(session.Document.Root.Children[^1] == second, "bring to front");
+
+    session.Select(first);
+    var copy = session.DuplicateSelection()!;
+    Assert(copy.Name == "Label3", $"duplicate gets fresh name (got {copy.Name})");
+    Assert(session.GetBounds(copy).Left ==
+           session.GetBounds(first).Left + session.GridTwips,
+        "duplicate offset by one grid step");
+
+    Assert(session.Delete(copy), "delete duplicate");
+    Assert(session.Document.FindControl("Label3") is null, "gone");
+    Assert(!session.Delete(session.Document.Root), "root cannot be deleted");
+
+    var dirtyBefore = session.SaveToString();
+    session.Undo(); // un-delete
+    Assert(session.Document.FindControl("Label3") is not null, "undo restores");
+    session.Redo();
+    Assert(session.SaveToString() == dirtyBefore, "redo reapplies");
+
+    var temp = Path.Combine(Path.GetTempPath(),
+        "vb7-designer-" + Guid.NewGuid().ToString("N") + ".frm");
+    try
+    {
+        session.Save(temp);
+        Assert(!session.IsDirty, "clean after save");
+        session.AddControl(item);
+        Assert(session.IsDirty, "dirty after edit");
+        session.Undo();
+        Assert(!session.IsDirty, "undo back to saved state is clean");
+    }
+    finally { File.Delete(temp); }
+});
+
+Check("typed property editing in VB6 value formats", () =>
+{
+    var session = DesignerSession.NewForm();
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!);
+    session.SetPropertyFromText(button, "Caption", "Say \"hi\"");
+    Assert(button.GetString("Caption") == "Say \"hi\"", "string with quotes");
+    session.SetPropertyFromText(button, "Enabled", "False");
+    Assert(button.GetBool("Enabled") == false, "boolean False");
+    Assert(button.GetProperty("Enabled")!.Comment == "False",
+        "VB6 'False comment written");
+    session.SetPropertyFromText(button, "BackColor", "#FF0000");
+    Assert(button.GetInt("BackColor") == 0x0000FF, "#RRGGBB -> OLE BGR");
+    Assert(button.GetProperty("BackColor")!.Value is FrmValue.Number
+        { SourceText: "&H000000FF&" }, "color serialized as &H…&");
+    session.SetPropertyFromText(button, "ForeColor", "vbBlue");
+    Assert(button.GetInt("ForeColor") == 0xFF0000, "named color vbBlue");
+    session.SetPropertyFromText(button, "ForeColor", "&H8000000F&");
+    Assert(button.GetInt("ForeColor") == unchecked((int)0x8000000F),
+        "system color");
+    session.SetPropertyFromText(button, "TabIndex", "3");
+    Assert(button.GetInt("TabIndex") == 3, "integer");
+    session.SetPropertyFromText(button, "TabIndex", "");
+    Assert(!button.HasProperty("TabIndex"), "empty text resets property");
+
+    var check = session.AddControl(ControlCatalog.FindPaletteItem("CheckBox")!);
+    session.SetPropertyFromText(check, "Value", "2 - Grayed");
+    Assert(check.GetInt("Value") == 2, "enum by choice text");
+    session.SetPropertyFromText(check, "Value", "Checked");
+    Assert(check.GetInt("Value") == 1, "enum by choice name");
+
+    AssertThrows<FormatException>(
+        () => session.SetPropertyFromText(button, "Enabled", "maybe"),
+        "bad boolean rejected");
+    AssertThrows<FormatException>(
+        () => session.SetPropertyFromText(button, "Left", "abc"),
+        "bad integer rejected");
+    AssertThrows<FormatException>(
+        () => session.SetPropertyFromText(button, "BackColor", "octarine"),
+        "bad color rejected");
+
+    // Inspector rows: catalog + values, unknown file props preserved.
+    var rows = session.GetPropertyRows(button);
+    Assert(rows.Any(r => r.Descriptor.Name == "Caption" &&
+                         r.Text == "Say \"hi\"" && r.IsSet),
+        "caption row with value");
+    Assert(rows.Any(r => r.Descriptor.Name == "Enabled" &&
+                         r.Text == "False"), "boolean row formatted");
+    Assert(rows.Any(r => r.Descriptor.Name == "BackColor" &&
+                         r.Text == "&H000000FF&"), "color row formatted");
+    AssertCompilesWinForms(session.SaveToString(), "Form1",
+        "property-edited form compiles");
+});
+
+Check("rename updates code references and handlers", () =>
+{
+    var calc = Path.Combine(examplesDir, "01-Calculator", "Form1.frm");
+    var session = DesignerSession.Open(calc);
+    var add = session.Document.FindControl("cmdAdd")!;
+    session.Rename(add, "cmdPlus");
+    Assert(session.Document.Code.Contains("Private Sub cmdPlus_Click()"),
+        "handler renamed");
+    Assert(!session.Document.Code.Contains("cmdAdd"), "no stale references");
+    AssertThrows<ArgumentException>(
+        () => session.Rename(add, "cmdSub"), "duplicate name rejected");
+    AssertThrows<ArgumentException>(
+        () => session.Rename(add, "9bad"), "invalid identifier rejected");
+    AssertCompilesWinForms(session.SaveToString(), "Form1",
+        "renamed form compiles", CalcModule());
+
+    session.Rename(session.Document.Root, "frmCalc");
+    Assert(session.Document.Code.Contains("Attribute VB_Name = \"frmCalc\""),
+        "VB_Name follows form rename");
+    Assert(session.Document.Code.Contains("Private Sub Form_Load()"),
+        "Form_ handler prefix kept");
+});
+
+// ---- 3. edit a sample end-to-end, recompile ------------------------------
+Check("sample edit session -> save -> WinForms compile", () =>
+{
+    var calc = Path.Combine(examplesDir, "01-Calculator", "Form1.frm");
+    var session = DesignerSession.Open(calc);
+    var originalCode = session.Document.Code;
+
+    var label = session.AddControl(ControlCatalog.FindPaletteItem("Label")!,
+        left: 120, top: 1560);
+    session.SetPropertyFromText(label, "Name", "lblHint");
+    session.SetPropertyFromText(label, "Caption", "Pick an operation");
+    var display = session.Document.FindControl("txtDisplay")!;
+    session.Select(display);
+    session.MoveSelection(120, 0);
+    var clear = session.Document.FindControl("cmdClear")!;
+    session.SetBounds(clear, 120, 1080, 840, 375);
+    session.SetPropertyFromText(session.Document.Root, "Caption", "Calculator!");
+    var equals = session.Document.FindControl("cmdEquals")!;
+    session.Delete(equals);
+    session.EnsureHandler(label, "Click");
+
+    var saved = session.SaveToString();
+    var reparsed = FrmParser.Parse(saved);
+    Assert(reparsed.FindControl("lblHint")!.GetString("Caption") ==
+           "Pick an operation", "added control survives save");
+    Assert(reparsed.FindControl("cmdEquals") is null, "deleted stays deleted");
+    Assert(reparsed.Code.Contains("Private Sub lblHint_Click()"),
+        "handler stub in code");
+    Assert(reparsed.Code.Contains("Private Sub cmdAdd_Click()"),
+        "original handlers preserved");
+    Assert(reparsed.Code.Length > originalCode.Length,
+        "code section only grew by the stub");
+    AssertCompilesWinForms(saved, "Form1", "edited sample compiles",
+        CalcModule());
+});
+
+// ---- 4. handler stubs ------------------------------------------------------
+Check("handler stubs: create, detect, control array, form events", () =>
+{
+    var session = DesignerSession.NewForm();
+    var button = session.AddControl(
+        ControlCatalog.FindPaletteItem("CommandButton")!);
+    var rows = session.GetEventRows(button);
+    Assert(rows.First(r => r.Descriptor.IsDefault).Descriptor.Name == "Click",
+        "button default event is Click");
+    Assert(!session.HandlerExists(button, "Click"), "no handler yet");
+    var handler = session.EnsureHandler(button, "Click");
+    Assert(handler == "Command1_Click", "handler name");
+    Assert(session.HandlerExists(button, "Click"), "handler detected");
+    var codeAfterFirst = session.Document.Code;
+    session.EnsureHandler(button, "Click");
+    Assert(session.Document.Code == codeAfterFirst, "no duplicate stub");
+
+    var text = session.AddControl(ControlCatalog.FindPaletteItem("TextBox")!);
+    session.EnsureHandler(text, "KeyPress");
+    Assert(session.Document.Code.Contains(
+        "Private Sub Text1_KeyPress(KeyAscii As Integer)"),
+        "KeyPress signature");
+    session.EnsureHandler(session.Document.Root, "Load");
+    Assert(session.Document.Code.Contains("Private Sub Form_Load()"),
+        "form Load stub uses Form_ prefix");
+    session.EnsureHandler(session.Document.Root, "Unload");
+    Assert(session.Document.Code.Contains(
+        "Private Sub Form_Unload(Cancel As Integer)"), "Unload signature");
+    AssertCompilesWinForms(session.SaveToString(), "Form1",
+        "stubbed form compiles");
+
+    // Control array element gets the Index parameter.
+    var arraySession = DesignerSession.FromSource("""
+        VERSION 5.00
+        Begin VB.Form Form1
+           Caption         =   "Array"
+           ClientHeight    =   3000
+           ClientWidth     =   4000
+           Begin VB.CommandButton cmdDigit
+              Caption         =   "0"
+              Height          =   375
+              Index           =   0
+              Left            =   120
+              Top             =   120
+              Width           =   495
+           End
+        End
+        Attribute VB_Name = "Form1"
+        Option Explicit
+        """);
+    var element = arraySession.Document.FindControl("cmdDigit")!;
+    arraySession.EnsureHandler(element, "Click");
+    Assert(arraySession.Document.Code.Contains(
+        "Private Sub cmdDigit_Click(Index As Integer)"),
+        "control-array Index parameter");
+    AssertCompilesWinForms(arraySession.SaveToString(), "Form1",
+        "array handler compiles");
+});
+
+// ---- 5. compile command construction ---------------------------------------
+Check("compile command: .vbp discovery, vb7c dll/exe forms", () =>
+{
+    var calc = Path.Combine(examplesDir, "01-Calculator", "Form1.frm");
+    var session = DesignerSession.Open(calc);
+    var input = session.FindCompileInput();
+    Assert(input is not null && input.EndsWith("Calculator.vbp"),
+        $"finds sibling .vbp (got {input})");
+
+    var dllCommand = session.BuildCompileCommand(
+        @"C:\vb7\vb7c.dll", outputDirectory: @"C:\out");
+    Assert(dllCommand.FileName == "dotnet", "dll runs via dotnet");
+    Assert(dllCommand.Arguments[0] == @"C:\vb7\vb7c.dll", "vb7c path first");
+    Assert(dllCommand.Arguments[1] == input, "project input");
+    Assert(dllCommand.ExpectedExePath is not null &&
+           dllCommand.ExpectedExePath.EndsWith("Calculator.exe"),
+        $"expected exe from .vbp Name (got {dllCommand.ExpectedExePath})");
+
+    var exeCommand = session.BuildCompileCommand(@"C:\vb7\vb7c.exe");
+    Assert(exeCommand.FileName == @"C:\vb7\vb7c.exe", "exe runs directly");
+    Assert(exeCommand.Arguments.Count == 2, "input + output dir");
+    Assert(exeCommand.OutputDirectory.EndsWith("bin"),
+        "default output is bin/ next to the project");
+
+    var lone = DesignerSession.NewForm();
+    Assert(lone.FindCompileInput() is null, "unsaved form has no input");
+    AssertThrows<InvalidOperationException>(
+        () => lone.BuildCompileCommand("vb7c.dll"),
+        "compile before save is an error, not a guess");
+});
+
+Check("catalog covers the palette scope, events are codegen-mapped", () =>
+{
+    var standard = ControlCatalog.Palette
+        .Where(p => p.Group == ControlCatalog.StandardGroup)
+        .Select(p => p.DisplayName).ToList();
+    foreach (var name in new[]
+    {
+        "Label", "TextBox", "CommandButton", "CheckBox", "OptionButton",
+        "ComboBox", "ListBox", "Frame", "PictureBox", "Timer",
+        "HScrollBar", "VScrollBar",
+    })
+        Assert(standard.Contains(name), $"Standard palette has {name}");
+    var additional = ControlCatalog.Palette
+        .Where(p => p.Group == ControlCatalog.AdditionalGroup)
+        .Select(p => p.DisplayName).ToList();
+    foreach (var name in new[] { "Menu", "DataGrid", "Shape", "Line", "Image" })
+        Assert(additional.Contains(name), $"Additional palette has {name}");
+    foreach (var item in ControlCatalog.Palette)
+    {
+        Assert(ControlCatalog.PropertiesFor(item.ShortType).Count > 0,
+            $"{item.DisplayName} has inspector properties");
+        Assert(ControlCatalog.EventsFor(item.ShortType)
+                   .Any(e => e.IsDefault),
+            $"{item.DisplayName} has a default event");
+    }
+});
+
+Console.WriteLine(failures == 0
+    ? $"DesignerCheck: {checks}/{checks} passed"
+    : $"DesignerCheck: {checks - failures}/{checks} passed, {failures} failed");
+return failures;

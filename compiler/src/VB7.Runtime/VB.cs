@@ -619,9 +619,36 @@ public static class VB
     public static VBArray<object> ArrayOf(params object?[] items) =>
         VBArray<object>.FromParams(items.Select(i => i ?? "").ToArray());
 
+    /// <summary>VB6 RGB(r, g, b) -> OLE color integer (BGR).</summary>
+    public static int RGB(object? r, object? g, object? b) =>
+        (CLng(r) & 0xFF) | ((CLng(g) & 0xFF) << 8) | ((CLng(b) & 0xFF) << 16);
+
+    /// <summary>VB6 QBColor(n) -> OLE color integer.</summary>
+    public static int QBColor(object? n) => CLng(n) switch
+    {
+        0 => RGB(0, 0, 0), 1 => RGB(0, 0, 170), 2 => RGB(0, 170, 0),
+        3 => RGB(0, 170, 170), 4 => RGB(170, 0, 0), 5 => RGB(170, 0, 170),
+        6 => RGB(170, 85, 0), 7 => RGB(170, 170, 170), 8 => RGB(85, 85, 85),
+        9 => RGB(85, 85, 255), 10 => RGB(85, 255, 85), 11 => RGB(85, 255, 255),
+        12 => RGB(255, 85, 85), 13 => RGB(255, 85, 255), 14 => RGB(255, 255, 85),
+        15 => RGB(255, 255, 255),
+        _ => throw new VBRuntimeException(5, "Invalid procedure call or argument"),
+    };
+
+    /// <summary>Headless LoadPicture stub (WinForms programs use
+    /// VB7.WinForms.VbForms.LoadPicture). Missing file is error 53,
+    /// empty path returns null, as in VB6.</summary>
+    public static object? LoadPicture(object? path)
+    {
+        var file = CStr(path);
+        if (file.Length == 0) return null;
+        if (!File.Exists(file)) throw new VBRuntimeException(53);
+        return null;
+    }
+
     // ---- console UI stubs ----------------------------------------------
     // Phase 1 is console-first: MsgBox prints, InputBox reads a line.
-    // The WinForms phase replaces these with real dialogs.
+    // WinForms programs use VB7.WinForms.VbDialogs instead.
     public static int MsgBox(object? prompt, object? buttons = null, object? title = null)
     {
         Console.WriteLine(CStr(prompt));

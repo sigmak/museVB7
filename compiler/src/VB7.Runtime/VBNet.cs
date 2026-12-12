@@ -396,13 +396,16 @@ public static class VBNet
 public class VBControl
 {
     public string Name { get; set; } = "";
+    public int Index { get; set; } = -1;
     public string Text { get; set; } = "";
     public string Caption { get; set; } = "";
     public bool Enabled { get; set; } = true;
     public bool Visible { get; set; } = true;
+    public bool Checked { get; set; }
     public int Value { get; set; }
     public int Interval { get; set; }
     public int ListIndex { get; set; } = -1;
+    public int NewIndex { get; set; } = -1;
     public int SelStart { get; set; }
     public int SelLength { get; set; }
     public string SelText { get; set; } = "";
@@ -413,6 +416,17 @@ public class VBControl
     public int Top { get; set; }
     public int Width { get; set; }
     public int Height { get; set; }
+    public int BackColor { get; set; }
+    public int ForeColor { get; set; }
+    public int Min { get; set; }
+    public int Max { get; set; }
+    public int SmallChange { get; set; }
+    public int LargeChange { get; set; }
+    public int Row { get; set; }
+    public int Col { get; set; }
+    public object? Tag { get; set; }
+    public object? Picture { get; set; }
+    public object? DataSource { get; set; }
 
     private readonly List<string> _items = new();
     public int ListCount => _items.Count;
@@ -425,10 +439,35 @@ public class VBControl
     public string get_List(int index) => _items[index];
     public void set_List(int index, string value) => _items[index] = value;
 
+    private readonly List<bool> _selected = new();
+    private readonly List<int> _itemData = new();
+    public bool get_Selected(int index) =>
+        index >= 0 && index < _selected.Count && _selected[index];
+    public void set_Selected(int index, bool value)
+    {
+        while (_selected.Count <= index) _selected.Add(false);
+        _selected[index] = value;
+    }
+    public int get_ItemData(int index) =>
+        index >= 0 && index < _itemData.Count ? _itemData[index] : 0;
+    public void set_ItemData(int index, int value)
+    {
+        while (_itemData.Count <= index) _itemData.Add(0);
+        _itemData[index] = value;
+    }
+
     public void AddItem(object? item, object? index = null)
     {
-        if (index is null) _items.Add(VB.CStr(item));
-        else _items.Insert(VB.CLng(index), VB.CStr(item));
+        if (index is null)
+        {
+            _items.Add(VB.CStr(item));
+            NewIndex = _items.Count - 1;
+        }
+        else
+        {
+            NewIndex = VB.CLng(index);
+            _items.Insert(NewIndex, VB.CStr(item));
+        }
     }
 
     public void RemoveItem(object? index)
@@ -451,4 +490,12 @@ public class VBControl
     public void Refresh() { }
     public void Show() { Visible = true; }
     public void Hide() { Visible = false; }
+    public void Cls() { }
+    public void Move(params object?[] args) { }
+    public void ZOrder(params object?[] args) { }
+    public void Print(params object?[] args) { }
+    public void Line(int x1, int y1, int x2, int y2, int? color = null) { }
+    public void Circle(int x, int y, int radius, int? color = null) { }
+    public void PSet(int x, int y, int? color = null) { }
+    public int Point(int x, int y) => -1;
 }

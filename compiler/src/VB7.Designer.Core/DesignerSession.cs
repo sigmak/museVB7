@@ -1,0 +1,775 @@
+using System.Diagnostics;
+using System.Text.RegularExpressions;
+using VB7.Compiler;
+
+namespace VB7.Designer;
+
+// ---------------------------------------------------------------------
+// Designer document session (roadmap phase 3B) — the headless core.
+//
+// One session edits one .frm: an FrmDocument tree (designer section)
+// plus the verbatim code section. All geometry is twips internally,
+// exactly as stored in the file; the WinForms shell converts to
+// pixels for display only. Saving goes through FrmSerializer, so the
+// file stays VB6-format compatible and the code section round-trips
+// byte-for-byte unless a handler stub / rename deliberately edits it.
+//
+// No WinForms (or any UI) dependency: selection, palette add, move /
+// resize with grid snap, typed property editing, z-order, snapshot
+// undo/redo, event-handler stubs, and the vb7c compile command are
+// all plain logic, unit-tested headless (tests/VB7.DesignerCheck).
+// ---------------------------------------------------------------------
+
+/// <summary>Control bounds in twips, as stored in the .frm file.</summary>
+public readonly record struct TwipRect(int Left, int Top, int Width, int Height)
+{
+    public int Right => Left + Width;
+    public int Bottom => Top + Height;
+}
+
+/// <summary>One Object Inspector row: descriptor + current display text.</summary>
+public sealed record PropertyRow(
+    PropertyDescriptor Descriptor, string Text, bool IsSet);
+
+/// <summary>One Events-tab row.</summary>
+public sealed record EventRow(
+    EventDescriptor Descriptor, string HandlerName, bool Exists);
+
+/// <summary>A constructed vb7c invocation (compile / compile+run).</summary>
+public sealed record CompileCommand(
+    string FileName, IReadOnlyList<string> Arguments, string InputPath,
+    string OutputDirectory, string? ExpectedExePath)
+{
+    public string DisplayText =>
+        FileName + " " + string.Join(" ",
+            Arguments.Select(a => a.Contains(' ') ? $"\"{a}\"" : a));
+}
+
+public sealed class DesignerSession
+{
+    private string _savedText;
+    private readonly List<FrmControl> _selection = new();
+    private readonly List<string> _undoStack = new();
+    private readonly List<string> _redoStack = new();
+    private int _transactionDepth;
+    private const int UndoLimit = 50;
+
+    private DesignerSession(FrmDocument document, string? filePath)
+    {
+        Document = document;
+        FilePath = filePath;
+        _savedText = FrmSerializer.Serialize(document);
+        _selection.Add(document.Root);
+    }
+
+    public FrmDocument Document { get; private set; }
+    public string? FilePath { get; private set; }
+
+    /// <summary>Grid size for snapping, in twips (120 = 8px at 96 DPI,
+    /// the VB6 default grid).</summary>
+    public int GridTwips { get; set; } = 120;
+    public bool SnapEnabled { get; set; } = true;
+
+    /// <summary>Raised after any model or selection change.</summary>
+    public event Action? Changed;
+
+    // ---- opening / creating -------------------------------------------
+
+    public static DesignerSession Open(string path) =>
+        new(FrmParser.Parse(File.ReadAllText(path)), Path.GetFullPath(path));
+
+    public static DesignerSession FromSource(string source, string? filePath = null) =>
+        new(FrmParser.Parse(source), filePath);
+
+    /// <summary>A new empty form, VB6-default shaped.</summary>
+    public static DesignerSession NewForm(string name = "Form1")
+    {
+        var root = new FrmControl("VB.Form", name);
+        root.SetProperty("Caption", new FrmValue.String(name));
+        root.SetProperty("ClientHeight", FrmValue.Number.Of(3600));
+        root.SetProperty("ClientLeft", FrmValue.Number.Of(0));
+        root.SetProperty("ClientTop", FrmValue.Number.Of(0));
+        root.SetProperty("ClientWidth", FrmValue.Number.Of(4800));
+        var doc = new FrmDocument
+        {
+            Root = root,
+            Code = $"Attribute VB_Name = \"{name}\"\nOption Explicit\n",
+        };
+        return new DesignerSession(doc, null);
+    }
+
+    // ---- dirty / save ---------------------------------------------------
+
+    /// <summary>Dirty = current serialization differs from last save.
+    /// Undoing back to the saved state clears the flag for free.</summary>
+    public bool IsDirty => FrmSerializer.Serialize(Document) != _savedText;
+
+    public string SaveToString() => FrmSerializer.Serialize(Document);
+
+    public void Save(string? path = null)
+    {
+        var target = path ?? FilePath
+            ?? throw new InvalidOperationException(
+                "No file path yet; pass one to Save(path).");
+        File.WriteAllText(target, SaveToString());
+        FilePath = Path.GetFullPath(target);
+        _savedText = SaveToString();
+        RaiseChanged();
+    }
+
+    // ---- selection -------------------------------------------------------
+
+    public IReadOnlyList<FrmControl> Selection => _selection;
+    public FrmControl? PrimarySelection =>
+        _selection.Count > 0 ? _selection[^1] : null;
+
+    public bool IsSelected(FrmControl control) => _selection.Contains(control);
+
+    public void Select(FrmControl control, bool additive = false)
+    {
+        if (!additive) _selection.Clear();
+        if (!_selection.Contains(control)) _selection.Add(control);
+        RaiseChanged();
+    }
+
+    public void ToggleSelect(FrmControl control)
+    {
+        if (!_selection.Remove(control)) _selection.Add(control);
+        RaiseChanged();
+    }
+
+    public void ClearSelection()
+    {
+        _selection.Clear();
+        RaiseChanged();
+    }
+
+    public void SelectAll()
+    {
+        _selection.Clear();
+        _selection.AddRange(Document.AllControls()
+            .Where(c => !c.IsMenu));
+        RaiseChanged();
+    }
+
+    // ---- undo / redo (snapshot based; .frm files are small) -------------
+
+    public bool CanUndo => _undoStack.Count > 0;
+    public bool CanRedo => _redoStack.Count > 0;
+
+    /// <summary>Group a burst of edits (a drag) into one undo step.</summary>
+    public void BeginTransaction()
+    {
+        if (_transactionDepth == 0) PushUndo();
+        _transactionDepth++;
+    }
+
+    public void EndTransaction()
+    {
+        if (_transactionDepth > 0) _transactionDepth--;
+        RaiseChanged();
+    }
+
+    private void PushUndo()
+    {
+        _undoStack.Add(FrmSerializer.Serialize(Document));
+        if (_undoStack.Count > UndoLimit) _undoStack.RemoveAt(0);
+        _redoStack.Clear();
+    }
+
+    /// <summary>Call before every mutation outside a transaction.</summary>
+    private void BeforeEdit()
+    {
+        if (_transactionDepth == 0) PushUndo();
+    }
+
+    public bool Undo()
+    {
+        if (_undoStack.Count == 0) return false;
+        _redoStack.Add(FrmSerializer.Serialize(Document));
+        Restore(_undoStack[^1]);
+        _undoStack.RemoveAt(_undoStack.Count - 1);
+        return true;
+    }
+
+    public bool Redo()
+    {
+        if (_redoStack.Count == 0) return false;
+        _undoStack.Add(FrmSerializer.Serialize(Document));
+        Restore(_redoStack[^1]);
+        _redoStack.RemoveAt(_redoStack.Count - 1);
+        return true;
+    }
+
+    private void Restore(string serialized)
+    {
+        Document = FrmParser.Parse(serialized);
+        _selection.Clear();
+        _selection.Add(Document.Root);
+        RaiseChanged();
+    }
+
+    // ---- palette add / delete / duplicate --------------------------------
+
+    /// <summary>VB6-style unique name: Command1, Command2, … skipping
+    /// names already in use (case-insensitive, root included).</summary>
+    public string UniqueName(string nameBase)
+    {
+        var used = new HashSet<string>(
+            Document.AllControls().Select(c => c.Name),
+            StringComparer.OrdinalIgnoreCase) { Document.Root.Name };
+        for (var i = 1; ; i++)
+        {
+            var candidate = nameBase + i;
+            if (!used.Contains(candidate)) return candidate;
+        }
+    }
+
+    /// <summary>
+    /// Add a control from the palette. Parent defaults to the selected
+    /// container (Frame/PictureBox) or the form; menus nest under the
+    /// selected menu or the form. Position defaults to a cascading
+    /// offset from the parent's top-left, snapped to the grid.
+    /// </summary>
+    public FrmControl AddControl(PaletteItem item, FrmControl? parent = null,
+        int? left = null, int? top = null)
+    {
+        BeforeEdit();
+        parent ??= DefaultParentFor(item);
+        var control = new FrmControl(item.TypeName, UniqueName(item.NameBase));
+
+        if (item.ShortType == "Menu")
+        {
+            control.SetProperty("Caption", new FrmValue.String(control.Name));
+        }
+        else
+        {
+            var cascade = 240 + 240 * (parent.Children.Count % 6);
+            var x = Snap(left ?? cascade);
+            var y = Snap(top ?? cascade);
+            if (item.ShortType == "Line")
+            {
+                control.SetProperty("X1", FrmValue.Number.Of(x));
+                control.SetProperty("Y1", FrmValue.Number.Of(y));
+                control.SetProperty("X2", FrmValue.Number.Of(x + item.DefaultWidth));
+                control.SetProperty("Y2", FrmValue.Number.Of(y + item.DefaultHeight));
+                control.SetProperty("BorderColor",
+                    new FrmValue.Number(0, ControlCatalog.FormatColor(0)));
+            }
+            else
+            {
+                control.SetProperty("Height", FrmValue.Number.Of(item.DefaultHeight));
+                control.SetProperty("Left", FrmValue.Number.Of(x));
+                control.SetProperty("Top", FrmValue.Number.Of(y));
+                control.SetProperty("Width", FrmValue.Number.Of(item.DefaultWidth));
+            }
+            switch (item.ShortType)
+            {
+                case "Label" or "CommandButton" or "CheckBox" or
+                     "OptionButton" or "Frame" or "DataGrid":
+                    control.SetProperty("Caption",
+                        new FrmValue.String(control.Name));
+                    break;
+                case "TextBox" or "ComboBox":
+                    control.SetProperty("Text", new FrmValue.String(""));
+                    break;
+                case "Timer":
+                    control.SetProperty("Interval", FrmValue.Number.Of(0));
+                    break;
+                case "HScrollBar" or "VScrollBar":
+                    control.SetProperty("Max", FrmValue.Number.Of(32767));
+                    break;
+                case "Shape":
+                    control.SetProperty("Shape", FrmValue.Number.Of(0));
+                    break;
+            }
+        }
+
+        parent.AddChild(control);
+        Select(control);
+        RaiseChanged();
+        return control;
+    }
+
+    private FrmControl DefaultParentFor(PaletteItem item)
+    {
+        var selected = PrimarySelection;
+        if (item.ShortType == "Menu")
+            return selected is { IsMenu: true } ? selected : Document.Root;
+        return selected is not null && ControlCatalog.IsContainer(selected)
+            ? selected
+            : Document.Root;
+    }
+
+    /// <summary>Delete a control (never the form root).</summary>
+    public bool Delete(FrmControl control)
+    {
+        if (control == Document.Root || control.Parent is null) return false;
+        BeforeEdit();
+        control.Parent.RemoveChild(control);
+        _selection.Remove(control);
+        if (_selection.Count == 0) _selection.Add(Document.Root);
+        RaiseChanged();
+        return true;
+    }
+
+    public int DeleteSelection()
+    {
+        var targets = _selection.Where(c => c != Document.Root).ToList();
+        if (targets.Count == 0) return 0;
+        BeginTransaction();
+        var deleted = targets.Count(Delete);
+        EndTransaction();
+        return deleted;
+    }
+
+    /// <summary>Duplicate the primary selection with a fresh unique
+    /// name, offset by one grid step (Ctrl+D in the shell).</summary>
+    public FrmControl? DuplicateSelection()
+    {
+        var source = PrimarySelection;
+        if (source is null || source == Document.Root ||
+            source.Parent is null)
+            return null;
+        BeforeEdit();
+        // Deep-clone through the serializer (keeps every property).
+        var clone = FrmParser.Parse(
+            "VERSION 5.00\n" + FrmSerializer.SerializeDesigner(source)).Root;
+        var item = ControlCatalog.FindPaletteItem(source.TypeName);
+        clone.Name = UniqueName(item?.NameBase ?? source.ShortType);
+        if (clone.GetString("Caption") == source.Name)
+            clone.SetProperty("Caption", new FrmValue.String(clone.Name));
+        source.Parent.AddChild(clone);
+        var bounds = GetBounds(clone);
+        SetBounds(clone, bounds.Left + GridTwips, bounds.Top + GridTwips,
+            bounds.Width, bounds.Height, snap: false);
+        Select(clone);
+        RaiseChanged();
+        return clone;
+    }
+
+    // ---- geometry (twips, grid snap) --------------------------------------
+
+    public int Snap(int twips) =>
+        SnapEnabled && GridTwips > 0
+            ? (int)Math.Round(twips / (double)GridTwips) * GridTwips
+            : twips;
+
+    public TwipRect GetBounds(FrmControl control)
+    {
+        if (control.IsForm)
+            return new TwipRect(0, 0,
+                control.GetInt("ClientWidth") ?? 4800,
+                control.GetInt("ClientHeight") ?? 3600);
+        if (control.ShortType == "Line")
+        {
+            var x1 = control.GetInt("X1") ?? 0;
+            var y1 = control.GetInt("Y1") ?? 0;
+            var x2 = control.GetInt("X2") ?? x1;
+            var y2 = control.GetInt("Y2") ?? y1;
+            return new TwipRect(Math.Min(x1, x2), Math.Min(y1, y2),
+                Math.Abs(x2 - x1), Math.Abs(y2 - y1));
+        }
+        var item = ControlCatalog.FindPaletteItem(control.TypeName);
+        return new TwipRect(
+            control.GetInt("Left") ?? 0,
+            control.GetInt("Top") ?? 0,
+            control.GetInt("Width") ?? item?.DefaultWidth ?? 480,
+            control.GetInt("Height") ?? item?.DefaultHeight ?? 480);
+    }
+
+    /// <summary>Set bounds in twips. Form resizes ClientWidth/Height;
+    /// Line moves its endpoints keeping direction; menus ignore this.
+    /// Minimum size is one grid step (except Line, which may be flat).</summary>
+    public void SetBounds(FrmControl control, int left, int top,
+        int width, int height, bool snap = true)
+    {
+        if (control.IsMenu) return;
+        BeforeEdit();
+        if (snap)
+        {
+            left = Snap(left); top = Snap(top);
+            width = Snap(width); height = Snap(height);
+        }
+        if (control.IsForm)
+        {
+            control.SetProperty("ClientWidth",
+                FrmValue.Number.Of(Math.Max(GridTwips, width)));
+            control.SetProperty("ClientHeight",
+                FrmValue.Number.Of(Math.Max(GridTwips, height)));
+        }
+        else if (control.ShortType == "Line")
+        {
+            var old = GetBounds(control);
+            var flipX = (control.GetInt("X2") ?? 0) < (control.GetInt("X1") ?? 0);
+            var flipY = (control.GetInt("Y2") ?? 0) < (control.GetInt("Y1") ?? 0);
+            _ = old;
+            control.SetProperty("X1", FrmValue.Number.Of(flipX ? left + width : left));
+            control.SetProperty("X2", FrmValue.Number.Of(flipX ? left : left + width));
+            control.SetProperty("Y1", FrmValue.Number.Of(flipY ? top + height : top));
+            control.SetProperty("Y2", FrmValue.Number.Of(flipY ? top : top + height));
+        }
+        else
+        {
+            control.SetProperty("Left", FrmValue.Number.Of(left));
+            control.SetProperty("Top", FrmValue.Number.Of(top));
+            control.SetProperty("Width",
+                FrmValue.Number.Of(Math.Max(GridTwips, width)));
+            control.SetProperty("Height",
+                FrmValue.Number.Of(Math.Max(GridTwips, height)));
+        }
+        RaiseChanged();
+    }
+
+    /// <summary>Move every selected control by a twip delta (the
+    /// primary selection's new position is snapped; the rest follow
+    /// by the same effective delta so relative layout is kept).</summary>
+    public void MoveSelection(int deltaLeft, int deltaTop)
+    {
+        var targets = _selection
+            .Where(c => c != Document.Root && !c.IsMenu).ToList();
+        if (targets.Count == 0) return;
+        BeforeEdit();
+        var primary = GetBounds(targets[^1]);
+        var effectiveLeft = Snap(primary.Left + deltaLeft) - primary.Left;
+        var effectiveTop = Snap(primary.Top + deltaTop) - primary.Top;
+        foreach (var control in targets)
+        {
+            var b = GetBounds(control);
+            SetBounds(control, b.Left + effectiveLeft, b.Top + effectiveTop,
+                b.Width, b.Height, snap: false);
+        }
+        RaiseChanged();
+    }
+
+    public enum Alignment { Left, Right, Top, Bottom, CenterHorizontal, CenterVertical }
+
+    /// <summary>Align the multi-selection to the primary control.</summary>
+    public void AlignSelection(Alignment alignment)
+    {
+        var targets = _selection
+            .Where(c => c != Document.Root && !c.IsMenu).ToList();
+        if (targets.Count < 2) return;
+        BeforeEdit();
+        var anchor = GetBounds(targets[^1]);
+        foreach (var control in targets[..^1])
+        {
+            var b = GetBounds(control);
+            var (left, top) = alignment switch
+            {
+                Alignment.Left => (anchor.Left, b.Top),
+                Alignment.Right => (anchor.Right - b.Width, b.Top),
+                Alignment.Top => (b.Left, anchor.Top),
+                Alignment.Bottom => (b.Left, anchor.Bottom - b.Height),
+                Alignment.CenterHorizontal =>
+                    (anchor.Left + (anchor.Width - b.Width) / 2, b.Top),
+                _ => (b.Left, anchor.Top + (anchor.Height - b.Height) / 2),
+            };
+            SetBounds(control, left, top, b.Width, b.Height, snap: false);
+        }
+        RaiseChanged();
+    }
+
+    // ---- z-order ------------------------------------------------------------
+    // .frm child order is back-to-front (last child is frontmost;
+    // the WinForms codegen adds children in reverse because WinForms
+    // puts the first-added control front-most). Bring-to-front
+    // therefore moves the control to the END of its sibling list,
+    // which is also where AddControl appends new controls.
+
+    public void BringToFront(FrmControl control)
+    {
+        if (control.Parent is null) return;
+        BeforeEdit();
+        control.Parent.Children.Remove(control);
+        control.Parent.Children.Add(control);
+        RaiseChanged();
+    }
+
+    public void SendToBack(FrmControl control)
+    {
+        if (control.Parent is null) return;
+        BeforeEdit();
+        control.Parent.Children.Remove(control);
+        control.Parent.Children.Insert(0, control);
+        RaiseChanged();
+    }
+
+    // ---- rename ---------------------------------------------------------------
+
+    private static readonly Regex IdentifierPattern =
+        new(@"^[A-Za-z_][A-Za-z0-9_]*$", RegexOptions.Compiled);
+
+    /// <summary>
+    /// Rename a control (or the form). Modern convenience VB6 lacked:
+    /// code references and &lt;name&gt;_Event handler names are updated
+    /// too (word-boundary replace in the code section; form handlers
+    /// keep the Form_ prefix, Attribute VB_Name follows). Throws
+    /// ArgumentException on an invalid or duplicate name.
+    /// </summary>
+    public void Rename(FrmControl control, string newName)
+    {
+        newName = newName.Trim();
+        if (!IdentifierPattern.IsMatch(newName))
+            throw new ArgumentException(
+                $"'{newName}' is not a valid VB6 name");
+        var clash = Document.AllControls().Append(Document.Root)
+            .Any(c => c != control &&
+                c.Name.Equals(newName, StringComparison.OrdinalIgnoreCase));
+        if (clash)
+            throw new ArgumentException($"Name '{newName}' is already in use");
+        if (control.Name == newName) return;
+        BeforeEdit();
+        var oldName = control.Name;
+        control.Name = newName;
+        if (control.IsForm)
+        {
+            var updated = Regex.Replace(Document.Code,
+                $@"(Attribute\s+VB_Name\s*=\s*""){Regex.Escape(oldName)}("")",
+                $"${{1}}{newName}${{2}}", RegexOptions.IgnoreCase);
+            // Some .frm files omit Attribute VB_Name; VB6 writes it,
+            // so add it when the form is renamed.
+            Document.Code = updated == Document.Code
+                ? $"Attribute VB_Name = \"{newName}\"\n" + Document.Code
+                : updated;
+        }
+        // Word-boundary, but "_" may follow (cmdAdd_Click handler):
+        // \b would not match before the underscore.
+        Document.Code = Regex.Replace(Document.Code,
+            $@"(?<![A-Za-z0-9_]){Regex.Escape(oldName)}(?![A-Za-z0-9])",
+            newName);
+        RaiseChanged();
+    }
+
+    // ---- property editing -------------------------------------------------------
+
+    /// <summary>Inspector rows: catalog properties first (with current
+    /// values or blank), then any extra properties present in the file
+    /// that the catalog does not know (kind inferred from the value).</summary>
+    public IReadOnlyList<PropertyRow> GetPropertyRows(FrmControl control)
+    {
+        var rows = new List<PropertyRow>();
+        var known = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        foreach (var descriptor in ControlCatalog.PropertiesFor(control.ShortType))
+        {
+            known.Add(descriptor.Name);
+            var property = control.GetProperty(descriptor.Name);
+            rows.Add(new PropertyRow(descriptor,
+                property is null ? "" :
+                    ControlCatalog.FormatValue(descriptor, property.Value),
+                property is not null));
+        }
+        foreach (var property in control.Properties)
+        {
+            if (known.Contains(property.Name) || property.IsBlock) continue;
+            var kind = property.Value is FrmValue.String
+                ? PropertyKind.Text : PropertyKind.Number;
+            var descriptor = new PropertyDescriptor(property.Name, kind);
+            rows.Add(new PropertyRow(descriptor,
+                ControlCatalog.FormatValue(descriptor, property.Value), true));
+        }
+        return rows;
+    }
+
+    /// <summary>Set a property from inspector text (VB6 value formats).
+    /// "Name" renames. Empty text removes the property (reset to
+    /// default), except for text properties where empty is a value.</summary>
+    public void SetPropertyFromText(FrmControl control, string name, string text)
+    {
+        if (name.Equals("Name", StringComparison.OrdinalIgnoreCase))
+        {
+            Rename(control, text);
+            return;
+        }
+        var descriptor = ControlCatalog.FindProperty(control.ShortType, name)
+            ?? new PropertyDescriptor(name,
+                control.GetProperty(name)?.Value is FrmValue.String
+                    ? PropertyKind.Text : PropertyKind.Number);
+        if (text.Trim().Length == 0 && descriptor.Kind != PropertyKind.Text)
+        {
+            BeforeEdit();
+            control.RemoveProperty(name);
+            RaiseChanged();
+            return;
+        }
+        var value = ControlCatalog.ParseValue(descriptor, text);
+        BeforeEdit();
+        control.SetProperty(descriptor.Name, value);
+        if (descriptor.Kind == PropertyKind.Boolean)
+            control.GetProperty(descriptor.Name)!.Comment =
+                value is FrmValue.Number { Value: not 0 } ? "True" : "False";
+        RaiseChanged();
+    }
+
+    public void SetProperty(FrmControl control, string name, FrmValue value)
+    {
+        BeforeEdit();
+        control.SetProperty(name, value);
+        RaiseChanged();
+    }
+
+    // ---- events / handler stubs ---------------------------------------------------
+
+    /// <summary>Handler name for a control event: Command1_Click;
+    /// form events use the Form_ prefix regardless of the form's name.</summary>
+    public static string HandlerName(FrmControl control, string eventName) =>
+        (control.IsForm ? "Form" : control.Name) + "_" + eventName;
+
+    /// <summary>All Sub names defined in the code section.</summary>
+    public IReadOnlyList<string> DefinedSubs() =>
+        Regex.Matches(Document.Code,
+                @"(?im)^\s*(?:Private\s+|Public\s+)?Sub\s+([A-Za-z_][A-Za-z0-9_]*)")
+            .Select(m => m.Groups[1].Value).ToList();
+
+    public bool HandlerExists(FrmControl control, string eventName) =>
+        DefinedSubs().Any(s => s.Equals(
+            HandlerName(control, eventName), StringComparison.OrdinalIgnoreCase));
+
+    public IReadOnlyList<EventRow> GetEventRows(FrmControl control) =>
+        ControlCatalog.EventsFor(control.ShortType)
+            .Select(e => new EventRow(e, HandlerName(control, e.Name),
+                HandlerExists(control, e.Name)))
+            .ToList();
+
+    /// <summary>
+    /// Ensure a handler stub exists in the code section (Delphi/VB6
+    /// double-click behavior). Control-array elements get the Index
+    /// parameter first, as VB6 writes it. Returns the handler name;
+    /// existing handlers are left untouched.
+    /// </summary>
+    public string EnsureHandler(FrmControl control, string eventName)
+    {
+        var descriptor = ControlCatalog.EventsFor(control.ShortType)
+            .FirstOrDefault(e => e.Name.Equals(eventName,
+                StringComparison.OrdinalIgnoreCase))
+            ?? throw new ArgumentException(
+                $"{control.ShortType} has no {eventName} event");
+        var handler = HandlerName(control, descriptor.Name);
+        if (HandlerExists(control, descriptor.Name)) return handler;
+
+        BeforeEdit();
+        var parameters = descriptor.Parameters;
+        if (control.Index is not null)
+            parameters = parameters.Length > 0
+                ? "Index As Integer, " + parameters
+                : "Index As Integer";
+        var code = Document.Code;
+        if (code.Length > 0 && !code.EndsWith('\n')) code += "\n";
+        if (!code.EndsWith("\n\n", StringComparison.Ordinal)) code += "\n";
+        code += $"Private Sub {handler}({parameters})\nEnd Sub\n";
+        Document.Code = code;
+        RaiseChanged();
+        return handler;
+    }
+
+    /// <summary>Replace the code section (the shell's code viewer;
+    /// full code editing is phase 4). Undoable like any other edit.</summary>
+    public void ReplaceCode(string code)
+    {
+        if (code == Document.Code) return;
+        BeforeEdit();
+        Document.Code = code;
+        RaiseChanged();
+    }
+
+    // ---- compile + run hook ---------------------------------------------------------
+
+    /// <summary>The .vbp next to the .frm that includes it, if any;
+    /// otherwise the .frm itself (vb7c compiles a lone form too).</summary>
+    public string? FindCompileInput()
+    {
+        if (FilePath is null) return null;
+        var dir = Path.GetDirectoryName(FilePath)!;
+        var frmName = Path.GetFileName(FilePath);
+        foreach (var vbp in Directory.GetFiles(dir, "*.vbp"))
+        {
+            if (File.ReadAllText(vbp).Contains(frmName,
+                    StringComparison.OrdinalIgnoreCase))
+                return vbp;
+        }
+        return FilePath;
+    }
+
+    /// <summary>Locate vb7c: $VB7C, then next to the designer, then a
+    /// sibling vb7c build output (repo layout).</summary>
+    public static string? ResolveVb7c()
+    {
+        var env = Environment.GetEnvironmentVariable("VB7C");
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+        var baseDir = AppContext.BaseDirectory;
+        string[] candidates =
+        {
+            Path.Combine(baseDir, "vb7c.exe"),
+            Path.Combine(baseDir, "vb7c.dll"),
+            Path.GetFullPath(Path.Combine(baseDir,
+                "..", "..", "..", "vb7c", "bin", "Release", "net10.0", "vb7c.dll")),
+            Path.GetFullPath(Path.Combine(baseDir,
+                "..", "..", "..", "vb7c", "bin", "Debug", "net10.0", "vb7c.dll")),
+        };
+        return candidates.FirstOrDefault(File.Exists);
+    }
+
+    /// <summary>
+    /// Construct (but do not run) the vb7c command for this form's
+    /// project. Pure construction, so it is testable on Linux where
+    /// the produced WinForms exe cannot run.
+    /// </summary>
+    public CompileCommand BuildCompileCommand(string vb7cPath,
+        string? inputPath = null, string? outputDirectory = null)
+    {
+        var input = inputPath ?? FindCompileInput()
+            ?? throw new InvalidOperationException(
+                "Save the form before compiling.");
+        var outDir = outputDirectory ?? Path.Combine(
+            Path.GetDirectoryName(Path.GetFullPath(input))!, "bin");
+        var assemblyName = AssemblyNameFor(input);
+        var expectedExe = Path.Combine(outDir, assemblyName + ".exe");
+        if (vb7cPath.EndsWith(".dll", StringComparison.OrdinalIgnoreCase))
+            return new CompileCommand("dotnet",
+                new[] { vb7cPath, input, outDir }, input, outDir, expectedExe);
+        return new CompileCommand(vb7cPath,
+            new[] { input, outDir }, input, outDir, expectedExe);
+    }
+
+    private string AssemblyNameFor(string inputPath)
+    {
+        if (inputPath.EndsWith(".vbp", StringComparison.OrdinalIgnoreCase))
+        {
+            foreach (var line in File.ReadAllLines(inputPath))
+            {
+                var eq = line.IndexOf('=');
+                if (eq > 0 && line[..eq].Trim().Equals("Name",
+                        StringComparison.OrdinalIgnoreCase))
+                    return line[(eq + 1)..].Trim().Trim('"');
+            }
+        }
+        return Path.GetFileNameWithoutExtension(inputPath);
+    }
+
+    /// <summary>Run vb7c and capture its output. The shell shows this
+    /// in its output pane; on success it may launch ExpectedExePath.</summary>
+    public async Task<(int ExitCode, string Output)> RunCompileAsync(
+        CompileCommand command, CancellationToken cancellationToken = default)
+    {
+        Directory.CreateDirectory(command.OutputDirectory);
+        var start = new ProcessStartInfo(command.FileName)
+        {
+            RedirectStandardOutput = true,
+            RedirectStandardError = true,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+        };
+        foreach (var argument in command.Arguments)
+            start.ArgumentList.Add(argument);
+        using var process = Process.Start(start)
+            ?? throw new InvalidOperationException(
+                $"Could not start {command.FileName}");
+        var stdout = process.StandardOutput.ReadToEndAsync(cancellationToken);
+        var stderr = process.StandardError.ReadToEndAsync(cancellationToken);
+        await process.WaitForExitAsync(cancellationToken);
+        return (process.ExitCode,
+            (await stdout) + (await stderr));
+    }
+
+    private void RaiseChanged() => Changed?.Invoke();
+}

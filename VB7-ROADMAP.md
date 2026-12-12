@@ -194,6 +194,6 @@ Community, .NET 10.
 | PoC (M8-0) | 완료 2026-12-12 | `compiler-poc/`, HelloForm.exe 162KB + dll 6.6KB |
 | 1단계 컴파일러 코어 | 완료 2026-12-12 | `compiler/`, 적합성 38/38, 샘플 dll 2,560 bytes + 런타임 19,968 bytes |
 | 2단계 컴파일러 완성 | 완료 2026-12-12 | `compiler/`, 적합성 108/108, 샘플 10/10 컴파일·동작 (폼은 헤드리스 스텁), 샘플 dll 3,584–4,608 bytes + 런타임 50,176 bytes |
-| 3단계 폼/디자이너 | 대기 | |
+| 3단계 폼/디자이너 | 완료 2026-12-12 (Windows 실행 확인만 남음) | A: .frm 모델/파서/직렬화 왕복, 샘플 10/10 WinForms 컴파일 (exe 160,768 + dll 4,608–6,656 + 런타임 53,760 + WinForms 래퍼 42,496 bytes), WinFormsCheck 26/26. B: 현대 폼 디자이너 (`VB7.Designer.Core` 헤드리스 코어 + `VB7.Designer` WinForms 셸, 델파이식 팔레트/Object Inspector, 스냅·가이드·다중 선택·검색 속성·핸들러 스텁·Compile/Run), DesignerCheck 20/20 (샘플 .frm 11개 세션 왕복 바이트 동일, 편집본 재컴파일), 디자이너 exe 162,304 + dll 56,832 + 코어 54,272 bytes (퍼블리시 폴더 11.4MB, 대부분 Roslyn). 적합성 108/108·샘플 10/10 유지. 남은 것: Windows에서 샘플 exe와 디자이너 GUI 실행 확인 |
 | 4단계 통합 IDE | 대기 | |
 | 5단계 배포 | 대기 | |
