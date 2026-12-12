@@ -36,6 +36,12 @@
       <ProjectReference Include="..\AvaloniaVisualBasic.Runtime\AvaloniaVisualBasic.Runtime.csproj" />
     </ItemGroup>
 
+    <!-- VB7 M7 phase 1: keep the curated System.* types the DotNet
+         bridge reaches by name from VB6 code (see the descriptor). -->
+    <ItemGroup>
+        <TrimmerRootDescriptor Include="ILLink.Descriptors.xml" />
+    </ItemGroup>
+
     <ItemGroup>
         <AvaloniaResource Include="Resources\**\*"/>
         <None Remove="form.ico" />
