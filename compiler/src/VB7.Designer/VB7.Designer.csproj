@@ -1,0 +1,51 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <!-- VB7 form designer (roadmap phase 3B): modern WinForms shell
+         over VB7.Designer.Core. Windows-only, framework-dependent;
+         EnableWindowsTargeting lets it compile on the Linux VM
+         (running it needs Windows + .NET 10 Desktop Runtime). -->
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <EnableWindowsTargeting>true</EnableWindowsTargeting>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <AssemblyName>VB7.Designer</AssemblyName>
+    <RootNamespace>VB7.Designer</RootNamespace>
+    <!-- Per-monitor DPI: without this Windows bitmap-stretches the
+         window at scaled display settings (blurry designer). -->
+    <ApplicationHighDpiMode>PerMonitorV2</ApplicationHighDpiMode>
+    <NoWarn>$(NoWarn);WFO1000</NoWarn>
+    <!-- Keep the publish folder small: no satellite resource folders. -->
+    <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\VB7.Designer.Core\VB7.Designer.Core.csproj" />
+    <ProjectReference Include="..\VB7.WinForms\VB7.WinForms.csproj" />
+  </ItemGroup>
+  <!-- Copy vb7c next to the designer so Compile/Run finds it without
+       configuration (DesignerSession.ResolveVb7c checks the app dir). -->
+  <Target Name="BuildVb7c" BeforeTargets="Build">
+    <MSBuild Projects="..\vb7c\vb7c.csproj" Targets="Build"
+             Properties="Configuration=$(Configuration)"
+             RemoveProperties="RuntimeIdentifier;SelfContained" />
+  </Target>
+  <Target Name="CopyVb7c" AfterTargets="Build">
+    <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.dll"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.runtimeconfig.json"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json"
+          DestinationFolder="$(OutDir)" SkipUnchangedFiles="true"
+          Condition="Exists('..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json')" />
+  </Target>
+  <Target Name="CopyVb7cToPublish" AfterTargets="Publish">
+    <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.dll"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.runtimeconfig.json"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true" />
+    <Copy SourceFiles="..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json"
+          DestinationFolder="$(PublishDir)" SkipUnchangedFiles="true"
+          Condition="Exists('..\vb7c\bin\$(Configuration)\net10.0\vb7c.deps.json')" />
+  </Target>
+</Project>

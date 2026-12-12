@@ -3,15 +3,29 @@ using Microsoft.CodeAnalysis.CSharp;
 
 namespace VB7.Compiler;
 
-public sealed record CompileResult(byte[] Dll, string GeneratedCSharp, string AssemblyName);
+public sealed record CompileResult(byte[] Dll, string GeneratedCSharp,
+    string AssemblyName, bool IsWinForms = false, string? StartupForm = null);
 
 /// <summary>One source file of a project compile (.bas/.cls/.frm).</summary>
 public sealed record ModuleInput(string Source, string ModuleName, ModuleKind KindHint);
 
 /// <summary>
-/// VB6 source -> AST -> C# -> Roslyn -> framework-dependent dll.
-/// The output references VB7.Runtime.dll and the shared .NET runtime,
-/// so it stays small (the PascalABC.NET deployment model).
+/// Project compile options. WinForms=false: headless dll (phase 2,
+/// VBControl stubs, runs anywhere). WinForms=true: real WinForms exe
+/// payload (phase 3A) — StartupForm from .vbp Startup=, or null for
+/// Sub Main startup. WinFormsAssemblyPath overrides the search for
+/// VB7.WinForms.dll.
+/// </summary>
+public sealed record CompileOptions(
+    bool WinForms = false,
+    string? StartupForm = null,
+    string? WinFormsAssemblyPath = null);
+
+/// <summary>
+/// VB6 source -> AST -> C# -> Roslyn -> framework-dependent dll/exe.
+/// The output references VB7.Runtime.dll (and VB7.WinForms.dll for
+/// form programs) plus the shared .NET runtime, so it stays small
+/// (the PascalABC.NET deployment model).
 /// </summary>
 public static class VbCompiler
 {
@@ -22,16 +36,21 @@ public static class VbCompiler
 
     /// <summary>
     /// Project-unit compile: several .bas/.cls/.frm modules into one
-    /// small framework-dependent dll. Forms compile against headless
-    /// VBControl stubs in phase 2 (real WinForms in phase 3).
+    /// small framework-dependent dll. With WinForms options the dll is
+    /// a Windows GUI executable payload; pair it with
+    /// <see cref="CreateAppHost"/> + <see cref="RuntimeConfigJson(bool)"/>
+    /// for a runnable win-x64 exe.
     /// </summary>
     public static CompileResult CompileProject(
-        IReadOnlyList<ModuleInput> inputs, string assemblyName)
+        IReadOnlyList<ModuleInput> inputs, string assemblyName,
+        CompileOptions? options = null)
     {
+        options ??= new CompileOptions();
         var asts = inputs
             .Select(i => VbParser.ParseModule(i.Source, i.ModuleName, i.KindHint))
             .ToList();
-        var csharp = new CodeGen(asts).Generate();
+        var csharp = new CodeGen(asts,
+            new CodeGenOptions(options.WinForms, options.StartupForm)).Generate();
 
         var tree = CSharpSyntaxTree.ParseText(csharp, path: assemblyName + ".cs");
         var references = ((string)AppContext.GetData("TRUSTED_PLATFORM_ASSEMBLIES")!)
@@ -39,16 +58,26 @@ public static class VbCompiler
             .Select(p => (MetadataReference)MetadataReference.CreateFromFile(p))
             .ToList();
         references.Add(MetadataReference.CreateFromFile(typeof(VB).Assembly.Location));
+        if (options.WinForms)
+        {
+            foreach (var reference in WinFormsReferences(options))
+                references.Add(MetadataReference.CreateFromFile(reference));
+        }
 
-        var hasMain = asts.Any(ast => ast.Kind == ModuleKind.Standard &&
-            ast.Procs.Any(p => !p.IsFunction &&
-                string.Equals(p.Name, "Main", StringComparison.OrdinalIgnoreCase)));
+        var hasMain = options.WinForms && options.StartupForm is not null ||
+            asts.Any(ast => ast.Kind == ModuleKind.Standard &&
+                ast.Procs.Any(p => !p.IsFunction &&
+                    string.Equals(p.Name, "Main", StringComparison.OrdinalIgnoreCase)));
         var compilation = CSharpCompilation.Create(
             assemblyName,
             new[] { tree },
             references,
             new CSharpCompilationOptions(
-                hasMain ? OutputKind.ConsoleApplication : OutputKind.DynamicallyLinkedLibrary,
+                options.WinForms
+                    ? OutputKind.WindowsApplication
+                    : hasMain
+                        ? OutputKind.ConsoleApplication
+                        : OutputKind.DynamicallyLinkedLibrary,
                 optimizationLevel: OptimizationLevel.Release,
                 mainTypeName: hasMain ? "Program" : null));
 
@@ -63,14 +92,248 @@ public static class VbCompiler
                 "Generated C# failed to compile:\n" + string.Join("\n", errors) +
                 "\n--- generated C# ---\n" + csharp);
         }
-        return new CompileResult(stream.ToArray(), csharp, assemblyName);
+        return new CompileResult(stream.ToArray(), csharp, assemblyName,
+            options.WinForms, options.StartupForm);
     }
 
-    public static string RuntimeConfigJson() => """
+    /// <summary>
+    /// Reference assemblies for a WinForms compile: the WindowsDesktop
+    /// targeting pack (System.Windows.Forms + System.Drawing.Common)
+    /// and VB7.WinForms.dll. The pack is found in the .NET SDK packs
+    /// folder or the NuGet cache (EnableWindowsTargeting downloads it
+    /// there on Linux); VB7_WINDOWSDESKTOP_REF overrides the folder.
+    /// </summary>
+    private static IEnumerable<string> WinFormsReferences(CompileOptions options)
+    {
+        var refDir = FindWindowsDesktopRefDir()
+            ?? throw new CompileException(
+                "Microsoft.WindowsDesktop.App.Ref targeting pack not found. " +
+                "Install the .NET 10 SDK (Windows) or build a WinForms " +
+                "project once with EnableWindowsTargeting=true so NuGet " +
+                "caches the pack, or set VB7_WINDOWSDESKTOP_REF to the " +
+                "pack's ref/net10.0 folder.");
+        // Reference the whole targeting pack, as the SDK's
+        // FrameworkReference does: WinForms types forward to
+        // System.Windows.Forms.Primitives / System.Private.Windows.*
+        // and Roslyn needs those assemblies present (DataGridView).
+        foreach (var dll in Directory.GetFiles(refDir, "*.dll").OrderBy(d => d))
+            yield return dll;
+        yield return FindWinFormsAssembly(options)
+            ?? throw new CompileException(
+                "VB7.WinForms.dll not found next to the compiler. Build " +
+                "src/VB7.WinForms or set VB7_WINFORMS_DLL to its path.");
+    }
+
+    private static string? FindWindowsDesktopRefDir()
+    {
+        var env = Environment.GetEnvironmentVariable("VB7_WINDOWSDESKTOP_REF");
+        if (!string.IsNullOrEmpty(env) && Directory.Exists(env)) return env;
+
+        var candidates = new List<string>();
+        void AddPackRoot(string? root, string packName)
         {
-          "runtimeOptions": {
-            "tfm": "net10.0",
-            "framework": { "name": "Microsoft.NETCore.App", "version": "10.0.0" }
+            if (string.IsNullOrEmpty(root)) return;
+            var packDir = Path.Combine(root, packName);
+            if (!Directory.Exists(packDir)) return;
+            foreach (var version in Directory.GetDirectories(packDir)
+                         .OrderByDescending(d => d))
+            {
+                var refDir = Path.Combine(version, "ref", "net10.0");
+                if (File.Exists(Path.Combine(refDir, "System.Windows.Forms.dll")))
+                    candidates.Add(refDir);
+            }
+        }
+
+        // SDK packs: <dotnet>/packs/Microsoft.WindowsDesktop.App.Ref/<ver>/ref/net10.0
+        var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+        var dotnetRoot = runtimeDir is null
+            ? null
+            : Directory.GetParent(runtimeDir)?.Parent?.Parent?.FullName;
+        AddPackRoot(dotnetRoot is null ? null : Path.Combine(dotnetRoot, "packs"),
+            "Microsoft.WindowsDesktop.App.Ref");
+        AddPackRoot(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".dotnet", "packs"), "Microsoft.WindowsDesktop.App.Ref");
+        // NuGet cache: ~/.nuget/packages/microsoft.windowsdesktop.app.ref/<ver>/ref/net10.0
+        AddPackRoot(Path.Combine(
+            Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
+            ".nuget", "packages"), "microsoft.windowsdesktop.app.ref");
+        return candidates.FirstOrDefault();
+    }
+
+    /// <summary>Locate VB7.WinForms.dll: explicit option, environment,
+    /// next to VB7.Runtime.dll / the compiler, or the repo layout
+    /// (src/VB7.WinForms/bin/&lt;config&gt;/net10.0-windows) above the
+    /// compiler folder. Public so vb7c can copy it to the output.</summary>
+    public static string? FindWinFormsAssembly(CompileOptions? options = null)
+    {
+        if (options?.WinFormsAssemblyPath is { } explicitPath &&
+            File.Exists(explicitPath))
+            return explicitPath;
+        var env = Environment.GetEnvironmentVariable("VB7_WINFORMS_DLL");
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+
+        var seeds = new[]
+        {
+            Path.GetDirectoryName(typeof(VB).Assembly.Location),
+            AppContext.BaseDirectory,
+            Environment.CurrentDirectory,
+        };
+        foreach (var seed in seeds)
+        {
+            if (seed is null) continue;
+            var beside = Path.Combine(seed, "VB7.WinForms.dll");
+            if (File.Exists(beside)) return beside;
+            // Walk up looking for the repo layout.
+            var dir = new DirectoryInfo(seed);
+            for (var depth = 0; dir is not null && depth < 8; depth++, dir = dir.Parent)
+            {
+                foreach (var config in new[] { "Release", "Debug" })
+                {
+                    var candidate = Path.Combine(dir.FullName, "src", "VB7.WinForms",
+                        "bin", config, "net10.0-windows", "VB7.WinForms.dll");
+                    if (File.Exists(candidate)) return candidate;
+                    candidate = Path.Combine(dir.FullName, "VB7.WinForms",
+                        "bin", config, "net10.0-windows", "VB7.WinForms.dll");
+                    if (File.Exists(candidate)) return candidate;
+                }
+            }
+        }
+        return null;
+    }
+
+    /// <summary>
+    /// Produce a win-x64 apphost exe for a compiled dll: copy the
+    /// .NET apphost template from the Microsoft.NETCore.App.Host.win-x64
+    /// pack and embed the dll name, exactly as `dotnet publish` does
+    /// (the template carries a 64-char placeholder hash). This keeps
+    /// Make a single Roslyn compile — no SDK publish step, no
+    /// self-contained bundle. VB7_APPHOST overrides the template path.
+    /// </summary>
+    public static byte[] CreateAppHost(string dllFileName)
+    {
+        var template = FindAppHostTemplate()
+            ?? throw new CompileException(
+                "win-x64 apphost template not found " +
+                "(Microsoft.NETCore.App.Host.win-x64 pack). Install the " +
+                ".NET 10 SDK or publish a win-x64 project once so NuGet " +
+                "caches the pack, or set VB7_APPHOST to apphost.exe.");
+        var bytes = File.ReadAllBytes(template);
+        // Placeholder embedded by the host pack (dotnet/runtime
+        // HostWriter): replaced with the dll name, NUL-padded.
+        // Verified against SDK publish output on this machine.
+        const string placeholder =
+            "c3ab8ff13720e8ad9047dd39466b3c8974e592c2fa383d4a3960714caef0c4f2";
+        var placeholderBytes = System.Text.Encoding.UTF8.GetBytes(placeholder);
+        var index = IndexOf(bytes, placeholderBytes);
+        if (index < 0)
+            throw new CompileException(
+                $"apphost template {template} has no embedded-name placeholder");
+        var nameBytes = System.Text.Encoding.UTF8.GetBytes(dllFileName);
+        if (nameBytes.Length > placeholderBytes.Length)
+            throw new CompileException($"dll name '{dllFileName}' is too long for apphost");
+        Array.Clear(bytes, index, placeholderBytes.Length);
+        nameBytes.CopyTo(bytes, index);
+        // GUI subsystem (2 = Windows GUI, no console window), as SDK
+        // publish does for WinExe: PE optional header Subsystem field.
+        var peOffset = BitConverter.ToInt32(bytes, 0x3C);
+        var subsystemOffset = peOffset + 4 + 20 + 68;
+        if (subsystemOffset + 2 <= bytes.Length)
+            BitConverter.GetBytes((ushort)2).CopyTo(bytes, subsystemOffset);
+        return bytes;
+    }
+
+    private static int IndexOf(byte[] haystack, byte[] needle)
+    {
+        for (var i = 0; i + needle.Length <= haystack.Length; i++)
+        {
+            var match = true;
+            for (var j = 0; j < needle.Length; j++)
+                if (haystack[i + j] != needle[j]) { match = false; break; }
+            if (match) return i;
+        }
+        return -1;
+    }
+
+    private static string? FindAppHostTemplate()
+    {
+        var env = Environment.GetEnvironmentVariable("VB7_APPHOST");
+        if (!string.IsNullOrEmpty(env) && File.Exists(env)) return env;
+
+        var roots = new List<string>();
+        var runtimeDir = Path.GetDirectoryName(typeof(object).Assembly.Location);
+        var dotnetRoot = runtimeDir is null
+            ? null
+            : Directory.GetParent(runtimeDir)?.Parent?.Parent?.FullName;
+        if (dotnetRoot is not null)
+            roots.Add(Path.Combine(dotnetRoot, "packs",
+                "Microsoft.NETCore.App.Host.win-x64"));
+        var home = Environment.GetFolderPath(Environment.SpecialFolder.UserProfile);
+        roots.Add(Path.Combine(home, ".dotnet", "packs",
+            "Microsoft.NETCore.App.Host.win-x64"));
+        roots.Add(Path.Combine(home, ".nuget", "packages",
+            "microsoft.netcore.app.host.win-x64"));
+
+        foreach (var root in roots)
+        {
+            if (!Directory.Exists(root)) continue;
+            foreach (var version in Directory.GetDirectories(root)
+                         .OrderByDescending(d => d))
+            {
+                var candidate = Path.Combine(version, "runtimes", "win-x64",
+                    "native", "apphost.exe");
+                if (File.Exists(candidate)) return candidate;
+            }
+        }
+        return null;
+    }
+
+    public static string RuntimeConfigJson() => RuntimeConfigJson(winForms: false);
+
+    public static string RuntimeConfigJson(bool winForms) => winForms
+        ? """
+          {
+            "runtimeOptions": {
+              "tfm": "net10.0",
+              "frameworks": [
+                { "name": "Microsoft.NETCore.App", "version": "10.0.0" },
+                { "name": "Microsoft.WindowsDesktop.App", "version": "10.0.0" }
+              ]
+            }
+          }
+          """
+        : """
+          {
+            "runtimeOptions": {
+              "tfm": "net10.0",
+              "framework": { "name": "Microsoft.NETCore.App", "version": "10.0.0" }
+            }
+          }
+          """;
+
+    /// <summary>Minimal deps.json for a WinForms exe (app + VB7
+    /// libraries are app-local; frameworks come from runtimeconfig).</summary>
+    public static string DepsJson(string assemblyName) => $$"""
+        {
+          "runtimeTarget": { "name": ".NETCoreApp,Version=v10.0/win-x64", "signature": "" },
+          "compilationOptions": {},
+          "targets": {
+            ".NETCoreApp,Version=v10.0/win-x64": {
+              "{{assemblyName}}/1.0.0": {
+                "runtime": { "{{assemblyName}}.dll": {} },
+                "dependencies": { "VB7.Runtime": "1.0.0", "VB7.WinForms": "1.0.0" }
+              },
+              "VB7.Runtime/1.0.0": { "runtime": { "VB7.Runtime.dll": {} } },
+              "VB7.WinForms/1.0.0": {
+                "dependencies": { "VB7.Runtime": "1.0.0" },
+                "runtime": { "VB7.WinForms.dll": {} }
+              }
+            }
+          },
+          "libraries": {
+            "{{assemblyName}}/1.0.0": { "type": "project", "serviceable": false, "sha512": "" },
+            "VB7.Runtime/1.0.0": { "type": "project", "serviceable": false, "sha512": "" },
+            "VB7.WinForms/1.0.0": { "type": "project", "serviceable": false, "sha512": "" }
           }
         }
         """;

@@ -4,6 +4,12 @@ using System.Text;
 
 namespace VB7.Compiler;
 
+/// <summary>Code generation options. WinForms=false is the headless
+/// phase-2 mode (VBControl stubs); WinForms=true generates real
+/// WinForms forms and a Program.Main running StartupForm (or Sub Main
+/// when StartupForm is null).</summary>
+public sealed record CodeGenOptions(bool WinForms = false, string? StartupForm = null);
+
 /// <summary>
 /// Semantic analysis + C# code generation, roadmap phases 1-2.
 ///
@@ -25,10 +31,18 @@ namespace VB7.Compiler;
 ///    mapping (429/438/450/440).
 /// Unsupported constructs raise CompileException, never silent
 /// mis-generation.
+///
+/// Phase 3A: with <see cref="CodeGenOptions.WinForms"/> form modules
+/// generate real WinForms classes (WinFormsCodeGen.cs) deriving from
+/// VB7.WinForms.VbForm with wrapper-control fields; without it they
+/// keep the phase-2 headless VBControl stubs so the conformance and
+/// samples harnesses run on any OS.
 /// </summary>
-public sealed class CodeGen
+public sealed partial class CodeGen
 {
     private readonly List<ModuleAst> _modules;
+    private readonly CodeGenOptions _options;
+    private bool WinForms => _options.WinForms;
     private readonly Dictionary<string, ModuleAst> _standard = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModuleAst> _classes = new(StringComparer.OrdinalIgnoreCase);
     private readonly Dictionary<string, ModuleAst> _forms = new(StringComparer.OrdinalIgnoreCase);
@@ -60,7 +74,7 @@ public sealed class CodeGen
         "Now","Date","Time","Year","Month","Day","Hour","Minute","Second","Weekday",
         "DateSerial","TimeSerial","DateAdd","DateDiff","Format",
         "IIf","Choose","Switch","UBound","LBound","Array","MsgBox","InputBox",
-        "EOF","FreeFile","Tab","Spc",
+        "EOF","FreeFile","Tab","Spc","RGB","QBColor","LoadPicture",
     };
 
     private static readonly Dictionary<string, string> VbConstants = new(StringComparer.OrdinalIgnoreCase)
@@ -78,9 +92,10 @@ public sealed class CodeGen
         ["vbMagenta"] = "16711935", ["vbCyan"] = "16776960", ["vbWhite"] = "16777215",
     };
 
-    public CodeGen(List<ModuleAst> modules)
+    public CodeGen(List<ModuleAst> modules, CodeGenOptions? options = null)
     {
         _modules = modules;
+        _options = options ?? new CodeGenOptions();
         foreach (var m in modules)
         {
             switch (m.Kind)
@@ -226,7 +241,27 @@ public sealed class CodeGen
             m.Kind == ModuleKind.Standard &&
             m.Procs.Any(p => p.Kind == ProcKind.Sub &&
                 string.Equals(p.Name, "Main", StringComparison.OrdinalIgnoreCase)));
-        if (mainModule is not null)
+        if (WinForms && _options.StartupForm is { } startup)
+        {
+            // .vbp Startup=<Form>: WinForms message loop on the VB6
+            // default instance of the startup form.
+            if (!_forms.TryGetValue(startup, out var startupModule))
+                throw new CompileException(
+                    $"Startup form '{startup}' is not a form in the project");
+            sb.AppendLine("public static class Program");
+            sb.AppendLine("{");
+            sb.AppendLine("    [System.STAThread]");
+            sb.AppendLine("    public static void Main()");
+            sb.AppendLine("    {");
+            sb.AppendLine("        System.Windows.Forms.Application.SetHighDpiMode(" +
+                          "System.Windows.Forms.HighDpiMode.PerMonitorV2);");
+            sb.AppendLine("        System.Windows.Forms.Application.EnableVisualStyles();");
+            sb.AppendLine("        System.Windows.Forms.Application.SetCompatibleTextRenderingDefault(false);");
+            sb.AppendLine($"        System.Windows.Forms.Application.Run({startupModule.Name}.Default);");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+        }
+        else if (mainModule is not null)
         {
             sb.AppendLine("public static class Program");
             sb.AppendLine("{");
@@ -478,23 +513,65 @@ public sealed class CodeGen
         foreach (var impl in module.Implements ?? new List<string>())
             interfaces.Add("I" + impl);
 
+        var baseList = new List<string>();
+        if (WinForms && module.Kind == ModuleKind.Form)
+            baseList.Add("VB7.WinForms.VbForm");
+        baseList.AddRange(interfaces);
         sb.AppendLine($"public {(isStatic ? "static " : "")}class {module.Name}" +
-                      (interfaces.Count > 0 ? " : " + string.Join(", ", interfaces) : ""));
+                      (baseList.Count > 0 ? " : " + string.Join(", ", baseList) : ""));
         sb.AppendLine("{");
 
         var ctx = EmptyCtx(module);
 
-        // Form controls (headless stubs in phase 2; WinForms in phase 3)
-        // and the VB6 default form instance.
-        if (module.Kind == ModuleKind.Form)
+        if (module.Kind == ModuleKind.Form && WinForms)
         {
+            GenWinFormsFormMembers(sb, module);
+        }
+        else if (module.Kind == ModuleKind.Form)
+        {
+            // Headless form (phase 2): VBControl stubs + default
+            // instance, so form logic runs without a display.
             sb.AppendLine($"    public static {module.Name} Default {{ get; }} = new {module.Name}();");
             sb.AppendLine("    public bool Visible { get; set; }");
             sb.AppendLine("    public string Caption { get; set; } = \"\";");
+            sb.AppendLine("    public string Name { get; set; } = \"" + module.Name + "\";");
+            sb.AppendLine("    public int Left { get; set; }");
+            sb.AppendLine("    public int Top { get; set; }");
+            sb.AppendLine("    public int Width { get; set; }");
+            sb.AppendLine("    public int Height { get; set; }");
+            sb.AppendLine("    public int ScaleWidth { get; set; }");
+            sb.AppendLine("    public int ScaleHeight { get; set; }");
+            sb.AppendLine("    public int BackColor { get; set; }");
+            sb.AppendLine("    public int ForeColor { get; set; }");
+            sb.AppendLine("    public int WindowState { get; set; }");
+            sb.AppendLine("    public int MousePointer { get; set; }");
+            sb.AppendLine("    public bool KeyPreview { get; set; }");
+            sb.AppendLine("    public bool Enabled { get; set; } = true;");
+            sb.AppendLine("    public object? Tag { get; set; }");
             sb.AppendLine("    public void Show() { Visible = true; }");
+            sb.AppendLine("    public void Show(object? modal) { Visible = true; }");
             sb.AppendLine("    public void Hide() { Visible = false; }");
+            sb.AppendLine("    public void Unload() { Visible = false; }");
+            sb.AppendLine("    public void Refresh() { }");
+            sb.AppendLine("    public void SetFocus() { }");
+            sb.AppendLine("    public void Cls() { }");
+            sb.AppendLine("    public void Print(params object?[] args) { }");
+            sb.AppendLine("    public void Move(params object?[] args) { }");
             foreach (var (controlName, _) in module.Controls ?? new())
-                sb.AppendLine($"    public VB7.VBControl {controlName} = new VB7.VBControl {{ Name = \"{controlName}\" }};");
+            {
+                var arraySize = ControlArraySize(module, controlName);
+                if (arraySize > 0)
+                {
+                    var elements = string.Join(", ", Enumerable.Range(0, arraySize)
+                        .Select(i => $"new VB7.VBControl {{ Name = \"{controlName}\", Index = {i} }}"));
+                    sb.AppendLine($"    public VB7.VBControl[] {controlName} = " +
+                                  $"new VB7.VBControl[] {{ {elements} }};");
+                }
+                else
+                {
+                    sb.AppendLine($"    public VB7.VBControl {controlName} = new VB7.VBControl {{ Name = \"{controlName}\" }};");
+                }
+            }
             sb.AppendLine();
         }
 
@@ -1112,12 +1189,79 @@ public sealed class CodeGen
                     return new Symbol(mName, new VbType(VbTypeKind.EnumType, e.Name), 0,
                         "enummember", null, module);
         if (module.Kind == ModuleKind.Form)
-            foreach (var (controlName, _) in module.Controls ?? new())
+        {
+            foreach (var (controlName, controlType) in module.Controls ?? new())
                 if (string.Equals(controlName, name, StringComparison.OrdinalIgnoreCase))
-                    return new Symbol(controlName, new VbType(VbTypeKind.Object), 0,
-                        "control", "control", module);
+                    return new Symbol(controlName, new VbType(VbTypeKind.Object),
+                        ControlArraySize(module, controlName) > 0 ? 1 : 0,
+                        "control", "control:" + controlType, module);
+            // VB6 form intrinsic members, usable unqualified inside the
+            // form (Caption = "...", Width, ...) and via Me./Form2.
+            if (FormMemberType(name) is { } formMemberType)
+                return new Symbol(CanonicalFormMember(name), formMemberType, 0,
+                    "formmember", null, module);
+        }
         return null;
     }
+
+    /// <summary>Control-array size (max Index + 1), or 0 when the
+    /// named control is not a control array.</summary>
+    private static int ControlArraySize(ModuleAst module, string controlName)
+    {
+        if (module.Designer is null) return 0;
+        var indices = module.Designer.AllControls()
+            .Where(c => string.Equals(c.Name, controlName,
+                        StringComparison.OrdinalIgnoreCase) && c.Index is not null)
+            .Select(c => c.Index!.Value)
+            .ToList();
+        return indices.Count == 0 ? 0 : indices.Max() + 1;
+    }
+
+    private static bool IsControlRef(string? refType) =>
+        refType is not null && refType.StartsWith("control", StringComparison.Ordinal);
+
+    private static string ControlTypeOf(string? refType) =>
+        refType is not null && refType.StartsWith("control:")
+            ? refType["control:".Length..] : "";
+
+    /// <summary>VB6 form intrinsic property types (Caption, Width in
+    /// twips, WindowState, ...). Null when not a form member.</summary>
+    private static VbType? FormMemberType(string name) => name.ToLowerInvariant() switch
+    {
+        "caption" or "name" => VbType.String,
+        "visible" or "enabled" or "keypreview" or "controlbox" or
+        "minbutton" or "maxbutton" or "showintaskbar" => VbType.Boolean,
+        "left" or "top" or "width" or "height" or "scalewidth" or
+        "scaleheight" or "scaleleft" or "scaletop" or "scalemode" or
+        "backcolor" or "forecolor" or "windowstate" or "mousepointer" or
+        "currentx" or "currenty" or "drawwidth" or "borderstyle" =>
+            VbType.Long,
+        "tag" or "picture" or "icon" or "font" => VbType.Object,
+        _ => null,
+    };
+
+    private static string CanonicalFormMember(string name) => name.ToLowerInvariant() switch
+    {
+        "caption" => "Caption", "name" => "Name", "visible" => "Visible",
+        "enabled" => "Enabled", "keypreview" => "KeyPreview",
+        "left" => "Left", "top" => "Top", "width" => "Width",
+        "height" => "Height", "scalewidth" => "ScaleWidth",
+        "scaleheight" => "ScaleHeight", "scaleleft" => "ScaleLeft",
+        "scaletop" => "ScaleTop", "scalemode" => "ScaleMode",
+        "backcolor" => "BackColor", "forecolor" => "ForeColor",
+        "windowstate" => "WindowState", "mousepointer" => "MousePointer",
+        "currentx" => "CurrentX", "currenty" => "CurrentY",
+        "drawwidth" => "DrawWidth", "tag" => "Tag",
+        _ => name,
+    };
+
+    /// <summary>VB6 form intrinsic methods (Show/Hide/Unload/...).</summary>
+    private static readonly HashSet<string> FormMethods =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Show", "Hide", "Unload", "Refresh", "SetFocus", "Cls",
+            "Print", "Move", "Line", "Circle", "PSet", "Point",
+        };
 
     private Symbol? LookupPublicStandard(string name)
     {
@@ -1378,7 +1522,9 @@ public sealed class CodeGen
                     : $"{pad}VB7.VB.Randomize({GenExpr(randomize.Seed, ctx)});");
                 break;
             case UnloadStmt unload:
-                sb.AppendLine($"{pad}VB7.VB.Unload({GenExpr(unload.Target, ctx)});");
+                sb.AppendLine(WinForms
+                    ? $"{pad}VB7.WinForms.VbForms.Unload({GenExpr(unload.Target, ctx)});"
+                    : $"{pad}VB7.VB.Unload({GenExpr(unload.Target, ctx)});");
                 break;
             case IfStmt ifStmt:
                 for (var i = 0; i < ifStmt.Branches.Count; i++)
@@ -1562,6 +1708,18 @@ public sealed class CodeGen
                     return $"{GenTarget(target, ctx, isSet)} = {converted};";
                 }))
             return;
+        // Indexed property assignment: lst.List(0) = "x",
+        // lst.Selected(0) = True, obj.Prop(i) = v -> set_X(i, v).
+        if (target is CallExpr { Target: MemberExpr indexed } call &&
+            IndexedPropertySetter(indexed, ctx) is { } setter)
+        {
+            var idx = call.Args.Select(a =>
+                ConvertCode(GenExpr(a.Value!, ctx), Infer(a.Value!, ctx), VbType.Long));
+            var converted = ConvertCode(GenExpr(value, ctx), Infer(value, ctx),
+                Infer(target, ctx));
+            sb.AppendLine($"{pad}{setter}({string.Join(", ", idx)}, {converted});");
+            return;
+        }
         var targetType2 = Infer(target, ctx);
         var code = ConvertCode(GenExpr(value, ctx), Infer(value, ctx), targetType2);
         // arr(i) = tmp where arr is a Variant-array (generic) parameter:
@@ -1705,6 +1863,9 @@ public sealed class CodeGen
         NameExpr n => Lookup(n.Name, ctx),
         MemberExpr { Target: null } => ctx.WithStack.Count > 0 ? ctx.WithStack[^1].Sym : null,
         NewExpr n => new Symbol("", new VbType(VbTypeKind.UserType, n.TypeName), 0, "new", n.TypeName),
+        // Control-array element: cmd(0).Caption — the element is a control.
+        CallExpr { Target: NameExpr n } when Lookup(n.Name, ctx) is { } sym &&
+            IsControlRef(sym.RefType) => sym with { Dims = 0 },
         _ => null,
     };
 
@@ -1752,6 +1913,33 @@ public sealed class CodeGen
             return $"{targetCode}[{string.Join(", ", idx)}]";
         }
         throw new CompileException("Only named arrays can be indexed");
+    }
+
+    /// <summary>VB6 indexed control properties lowered to get_/set_.</summary>
+    private static readonly HashSet<string> ControlIndexedProperties =
+        new(StringComparer.OrdinalIgnoreCase) { "List", "Selected", "ItemData" };
+
+    /// <summary>Setter call target for an indexed-property assignment
+    /// (control List/Selected/ItemData, class indexed Property Let),
+    /// or null when the target is a plain array element.</summary>
+    private string? IndexedPropertySetter(MemberExpr m, Ctx ctx)
+    {
+        var sym = m.Target is null
+            ? (ctx.WithStack.Count > 0 ? ctx.WithStack[^1].Sym : null)
+            : SymbolOfExpr(m.Target, ctx);
+        if (IsControlRef(sym?.RefType) && ControlIndexedProperties.Contains(m.Name))
+        {
+            var canonical = ControlIndexedProperties.First(p =>
+                string.Equals(p, m.Name, StringComparison.OrdinalIgnoreCase));
+            var targetCode = m.Target is null
+                ? ctx.WithStack[^1].Temp
+                : GenExpr(m.Target, ctx);
+            return $"{targetCode}.set_{canonical}";
+        }
+        if (IsIndexedProperty(m, ctx))
+            return $"{GenMemberTarget(m, ctx, isSet: false).Replace(
+                "." + m.Name, ".set_" + m.Name)}";
+        return null;
     }
 
     private bool IsIndexedProperty(MemberExpr m, Ctx ctx)
@@ -1833,8 +2021,8 @@ public sealed class CodeGen
             ? targetSym?.Type ?? VbType.Variant
             : Infer(m.Target, ctx);
 
-        if (targetSym?.RefType == "control")
-            return ControlMemberType(m.Name);
+        if (IsControlRef(targetSym?.RefType))
+            return ControlMemberType(m.Name, ControlTypeOf(targetSym?.RefType));
         if (targetType.Kind == VbTypeKind.UserType && targetType.Name is not null)
         {
             if (_modules.Any(mod => mod.Types.Any(t =>
@@ -1860,8 +2048,8 @@ public sealed class CodeGen
                 var get = group?.FirstOrDefault(p => p.Kind == ProcKind.PropertyGet);
                 if (get is not null) return get.ReturnType;
                 if (classModule.Kind == ModuleKind.Form &&
-                    m.Name is "Visible" or "Caption")
-                    return m.Name == "Visible" ? VbType.Boolean : VbType.String;
+                    FormMemberType(m.Name) is { } formType)
+                    return formType;
                 throw new CompileException(
                     $"Class {targetType.Name} has no member '{m.Name}' (VB6 error 438)");
             }
@@ -1878,12 +2066,26 @@ public sealed class CodeGen
         throw new CompileException($"Member access '.{m.Name}' is not supported here");
     }
 
-    private static VbType ControlMemberType(string name) => name.ToLowerInvariant() switch
+    private VbType ControlMemberType(string name, string controlType = "")
     {
-        "text" or "caption" or "seltext" => VbType.String,
-        "enabled" or "visible" or "locked" or "multiline" => VbType.Boolean,
-        _ => VbType.Long,
-    };
+        var shortType = controlType[(controlType.LastIndexOf('.') + 1)..];
+        // Value differs per control: OptionButton/CommandButton Boolean,
+        // CheckBox 0/1/2 and scroll bars Integer/Long. Headless
+        // VBControl.Value is one int field, so headless stays Long
+        // (True converts to -1, as in VB6).
+        if (WinForms && name.Equals("Value", StringComparison.OrdinalIgnoreCase) &&
+            shortType is "OptionButton" or "CommandButton")
+            return VbType.Boolean;
+        return name.ToLowerInvariant() switch
+        {
+            "text" or "caption" or "seltext" or "name" => VbType.String,
+            "enabled" or "visible" or "locked" or "multiline" or "checked" or
+            "tabstop" or "autosize" or "sorted" or "stretch" => VbType.Boolean,
+            "tag" or "picture" or "font" or "container" or "datasource" =>
+                VbType.Object,
+            _ => VbType.Long,
+        };
+    }
 
     private VbType InferCall(CallExpr c, Ctx ctx)
     {
@@ -1911,9 +2113,15 @@ public sealed class CodeGen
             var targetSym = m.Target is null
                 ? (ctx.WithStack.Count > 0 ? ctx.WithStack[^1].Sym : null)
                 : SymbolOfExpr(m.Target, ctx);
-            if (targetSym?.RefType == "control")
-                return m.Name.Equals("List", StringComparison.OrdinalIgnoreCase)
-                    ? VbType.String : VbType.Variant;
+            if (IsControlRef(targetSym?.RefType))
+                return m.Name.ToLowerInvariant() switch
+                {
+                    "list" => VbType.String,
+                    "selected" => VbType.Boolean,
+                    "itemdata" => VbType.Long,
+                    "point" => VbType.Long,
+                    _ => VbType.Variant,
+                };
             var targetType = m.Target is null
                 ? targetSym?.Type ?? VbType.Variant
                 : Infer(m.Target, ctx);
@@ -1948,8 +2156,9 @@ public sealed class CodeGen
     {
         "len" or "instr" or "instrrev" or "asc" or "ubound" or "lbound" or
         "year" or "month" or "day" or "hour" or "minute" or "second" or "weekday" or "msgbox" or
-        "freefile"
+        "freefile" or "rgb" or "qbcolor"
             => VbType.Long,
+        "loadpicture" => VbType.Object,
         "eof" => VbType.Boolean,
         "cint" => VbType.Integer,
         "clng" => VbType.Long,
@@ -2090,6 +2299,20 @@ public sealed class CodeGen
             return $"{std.Name}.{m.Name}";
         if (m.Target is NameExpr formName && _forms.TryGetValue(formName.Name, out var form))
             return $"{form.Name}.Default.{m.Name}";
+        // Control-array Count/LBound/UBound (array field in C#).
+        if (m.Target is NameExpr arrayName &&
+            Lookup(arrayName.Name, ctx) is { Dims: > 0 } arraySym &&
+            IsControlRef(arraySym.RefType))
+        {
+            return m.Name.ToLowerInvariant() switch
+            {
+                "count" => $"{arraySym.Name}.Length",
+                "lbound" => "0",
+                "ubound" => $"({arraySym.Name}.Length - 1)",
+                _ => throw new CompileException(
+                    $"Control array '{arrayName.Name}' has no member '{m.Name}'"),
+            };
+        }
         _ = InferMember(m, ctx); // validates
         return $"{DotNetCastCode(m.Target, ctx)}.{m.Name}";
     }
@@ -2108,6 +2331,13 @@ public sealed class CodeGen
             if (found is not null)
                 return GenUserCall(found.Value.Module, found.Value.Proc, c, ctx,
                     targetCode: null);
+            // Bare form method inside the form: Show / Hide / Cls / ...
+            if (ctx.Module.Kind == ModuleKind.Form && FormMethods.Contains(n.Name))
+            {
+                var canonical = FormMethods.First(m =>
+                    string.Equals(m, n.Name, StringComparison.OrdinalIgnoreCase));
+                return $"{canonical}({GenPlainArgs(c, ctx)})";
+            }
             var prop = FindProperty(n.Name, ctx);
             var get = prop?.Group.FirstOrDefault(p => p.Kind == ProcKind.PropertyGet);
             if (get is not null)
@@ -2143,6 +2373,12 @@ public sealed class CodeGen
                 return $"VB7.VBFile.Tab({GenPlainArgs(c, ctx)})";
             case "Spc":
                 return $"VB7.VBFile.Spc({GenPlainArgs(c, ctx)})";
+            case "MsgBox" when WinForms:
+                return $"VB7.WinForms.VbDialogs.MsgBox({GenPlainArgs(c, ctx)})";
+            case "InputBox" when WinForms:
+                return $"VB7.WinForms.VbDialogs.InputBox({GenPlainArgs(c, ctx)})";
+            case "LoadPicture" when WinForms:
+                return $"VB7.WinForms.VbForms.LoadPicture({GenPlainArgs(c, ctx)})";
             case "InStr" when ctx.Module.OptionCompareText:
                 return $"VB7.VB.InStrCmp(true, {GenPlainArgs(c, ctx)})";
             case "UBound":
@@ -2246,10 +2482,14 @@ public sealed class CodeGen
                     $"'.{m.Name}' used outside a With block (VB6 error 91 at run time)"))
             : DotNetCastCode(m.Target, ctx);
 
-        if (targetSym?.RefType == "control")
+        if (IsControlRef(targetSym?.RefType))
         {
-            if (m.Name.Equals("List", StringComparison.OrdinalIgnoreCase))
-                return $"{targetCode}.get_List({GenPlainArgs(c, ctx)})";
+            if (ControlIndexedProperties.Contains(m.Name))
+            {
+                var canonical = ControlIndexedProperties.First(p =>
+                    string.Equals(p, m.Name, StringComparison.OrdinalIgnoreCase));
+                return $"{targetCode}.get_{canonical}({GenPlainArgs(c, ctx)})";
+            }
             return $"{targetCode}.{m.Name}({GenPlainArgs(c, ctx)})";
         }
         var targetType = m.Target is null
@@ -2297,8 +2537,12 @@ public sealed class CodeGen
                 ConvertCode(GenExpr(a.Value!, ctx), Infer(a.Value!, ctx), VbType.Long));
             return $"{targetCode}.{member}[{string.Join(", ", idx)}]";
         }
-        if (classModule.Kind == ModuleKind.Form && member is "Show" or "Hide")
-            return $"{targetCode}.{member}()";
+        if (classModule.Kind == ModuleKind.Form && FormMethods.Contains(member))
+        {
+            var canonical = FormMethods.First(m =>
+                string.Equals(m, member, StringComparison.OrdinalIgnoreCase));
+            return $"{targetCode}.{canonical}({GenPlainArgs(c, ctx)})";
+        }
         throw new CompileException(
             $"Class {classModule.Name} has no member '{member}' (VB6 error 438)");
     }

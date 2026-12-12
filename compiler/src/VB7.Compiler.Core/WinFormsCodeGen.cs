@@ -1,0 +1,894 @@
+using System.Globalization;
+using System.Text;
+
+namespace VB7.Compiler;
+
+// ---------------------------------------------------------------------
+// .frm -> WinForms code generation (roadmap phase 3A, design doc §5).
+//
+// Mapping summary (VB6 -> generated field type in VB7.WinForms):
+//   Form -> VbForm base class      Label -> VbLabel
+//   TextBox -> VbTextBox           CommandButton -> VbButton
+//   CheckBox -> VbCheckBox         OptionButton -> VbOptionButton
+//   ComboBox -> VbComboBox         ListBox -> VbListBox
+//   Frame -> VbFrame (GroupBox)    PictureBox -> VbPictureBox
+//   Image -> VbImage               Timer -> VbTimer
+//   HScrollBar/VScrollBar          Menu -> VbMenuItem + MenuStrip
+//   DataGrid -> VbDataGrid         Shape -> VbShape, Line -> VbLine
+//
+// VB6 property names (Caption, Value, ListIndex, AddItem, twips
+// Left/Top/Width/Height, OLE BackColor/ForeColor) are wrapper members
+// in VB7.WinForms, so InitializeComponent assigns the exact .frm
+// values and user code compiles unchanged. Properties with no
+// WinForms equivalent become a comment in the generated code (never
+// silently dropped, never a hard error for real-world .frm files);
+// unknown control TYPES are a compile error.
+// ---------------------------------------------------------------------
+
+public sealed partial class CodeGen
+{
+    private static string? WrapperType(FrmControl control) =>
+        control.ShortType.ToLowerInvariant() switch
+        {
+            "label" => "VB7.WinForms.VbLabel",
+            "textbox" => "VB7.WinForms.VbTextBox",
+            "commandbutton" => "VB7.WinForms.VbButton",
+            "checkbox" => "VB7.WinForms.VbCheckBox",
+            "optionbutton" => "VB7.WinForms.VbOptionButton",
+            "combobox" => "VB7.WinForms.VbComboBox",
+            "listbox" => "VB7.WinForms.VbListBox",
+            "frame" => "VB7.WinForms.VbFrame",
+            "picturebox" => "VB7.WinForms.VbPictureBox",
+            "image" => "VB7.WinForms.VbImage",
+            "timer" => "VB7.WinForms.VbTimer",
+            "hscrollbar" => "VB7.WinForms.VbHScrollBar",
+            "vscrollbar" => "VB7.WinForms.VbVScrollBar",
+            "menu" => "VB7.WinForms.VbMenuItem",
+            "shape" => "VB7.WinForms.VbShape",
+            "line" => "VB7.WinForms.VbLine",
+            "datagrid" => "VB7.WinForms.VbDataGrid",
+            _ => null,
+        };
+
+    private static bool IsContainer(FrmControl control) =>
+        control.IsForm || control.ShortType is "Frame" or "PictureBox";
+
+    /// <summary>Distinct controls by name, in designer order. Control
+    /// arrays collapse to one entry (the first element).</summary>
+    private static List<FrmControl> DistinctControls(FrmDocument designer)
+    {
+        var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+        var result = new List<FrmControl>();
+        foreach (var control in designer.AllControls())
+            if (seen.Add(control.Name))
+                result.Add(control);
+        return result;
+    }
+
+    private void GenWinFormsFormMembers(StringBuilder sb, ModuleAst module)
+    {
+        var designer = module.Designer
+            ?? throw new CompileException(
+                $"Form {module.Name} has no designer section; " +
+                "WinForms codegen needs the .frm Begin/End block");
+        var distinct = DistinctControls(designer);
+        foreach (var control in designer.AllControls())
+            if (WrapperType(control) is null)
+                throw new CompileException(
+                    $"Control type '{control.TypeName}' ({control.Name}) is not " +
+                    "supported by WinForms codegen yet (phase 3A mapping: " +
+                    "Label/TextBox/CommandButton/CheckBox/OptionButton/ComboBox/" +
+                    "ListBox/Frame/PictureBox/Image/Timer/HScrollBar/VScrollBar/" +
+                    "Menu/DataGrid/Shape/Line)");
+
+        // VB6 default instance: Form2.Show / Form2.Caption use it;
+        // after Unload the next reference creates a fresh instance.
+        sb.AppendLine($"    private static {module.Name}? __default;");
+        sb.AppendLine($"    public static {module.Name} Default => __default ??= new {module.Name}();");
+        sb.AppendLine($"    private static void __ResetDefault({module.Name} form)");
+        sb.AppendLine("    {");
+        sb.AppendLine("        if (object.ReferenceEquals(__default, form)) __default = null;");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+
+        var hasMenus = designer.Root.Children.Any(c => c.IsMenu);
+        var hasToolTips = designer.AllControls().Any(c => c.HasProperty("ToolTipText"));
+        if (hasMenus)
+            sb.AppendLine("    private System.Windows.Forms.MenuStrip __menuStrip = null!;");
+        if (hasToolTips)
+            sb.AppendLine("    private System.Windows.Forms.ToolTip __toolTip = null!;");
+        foreach (var control in distinct)
+        {
+            var type = WrapperType(control)!;
+            var arraySize = ControlArraySize(module, control.Name);
+            sb.AppendLine(arraySize > 0
+                ? $"    public {type}[] {control.Name} = null!;"
+                : $"    public {type} {control.Name} = null!;");
+        }
+        sb.AppendLine();
+
+        sb.AppendLine($"    public {module.Name}()");
+        sb.AppendLine("    {");
+        sb.AppendLine("        InitializeComponent();");
+        sb.AppendLine("        FormClosed += (s, e) => __ResetDefault(this);");
+        GenEventWiring(sb, module, designer, indent: 2);
+        var initialize = module.Procs.FirstOrDefault(p =>
+            string.Equals(p.Name, "Form_Initialize", StringComparison.OrdinalIgnoreCase));
+        if (initialize is not null)
+            sb.AppendLine("        Form_Initialize();");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+
+        GenInitializeComponent(sb, module, designer, distinct, hasMenus, hasToolTips);
+    }
+
+    private void GenInitializeComponent(StringBuilder sb, ModuleAst module,
+        FrmDocument designer, List<FrmControl> distinct, bool hasMenus, bool hasToolTips)
+    {
+        var pad = "        ";
+        sb.AppendLine("    private void InitializeComponent()");
+        sb.AppendLine("    {");
+        sb.AppendLine(pad + "SuspendLayout();");
+
+        // Create controls (arrays: every slot, holes included but not
+        // added to a parent — VB6 indices may be sparse).
+        if (hasMenus)
+            sb.AppendLine(pad + "__menuStrip = new System.Windows.Forms.MenuStrip();");
+        if (hasToolTips)
+            sb.AppendLine(pad + "__toolTip = new System.Windows.Forms.ToolTip();");
+        foreach (var control in distinct)
+        {
+            var type = WrapperType(control)!;
+            var arraySize = ControlArraySize(module, control.Name);
+            if (arraySize > 0)
+            {
+                sb.AppendLine(pad + $"{control.Name} = new {type}[{arraySize}];");
+                sb.AppendLine(pad + $"for (int __i = 0; __i < {arraySize}; __i++)");
+                sb.AppendLine(pad + $"    {control.Name}[__i] = new {type} " +
+                              $"{{ Name = \"{control.Name}\", Index = __i }};");
+            }
+            else
+            {
+                sb.AppendLine(pad + $"{control.Name} = new {type} " +
+                              $"{{ Name = \"{control.Name}\" }};");
+            }
+        }
+        sb.AppendLine();
+
+        // Properties, depth-first in designer order.
+        ApplyFormProperties(sb, designer.Root, pad);
+        foreach (var control in designer.AllControls())
+            ApplyControlProperties(sb, module, control, pad);
+
+        // Parenting. WinForms z-order: first added is front-most;
+        // VB6 file order is back-to-front, so add in reverse.
+        sb.AppendLine();
+        AddChildren(sb, module, designer.Root, pad);
+        if (hasMenus)
+        {
+            sb.AppendLine(pad + "MainMenuStrip = __menuStrip;");
+            sb.AppendLine(pad + "Controls.Add(__menuStrip);");
+        }
+
+        // CommandButton Default/Cancel -> AcceptButton/CancelButton.
+        foreach (var control in designer.AllControls()
+                     .Where(c => c.ShortType == "CommandButton"))
+        {
+            var target = TargetExpr(module, control);
+            if (control.GetBool("Default") == true)
+                sb.AppendLine(pad + $"AcceptButton = {target};");
+            if (control.GetBool("Cancel") == true)
+                sb.AppendLine(pad + $"CancelButton = {target};");
+        }
+
+        sb.AppendLine(pad + "ResumeLayout(false);");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+    }
+
+    private string TargetExpr(ModuleAst module, FrmControl control) =>
+        control.Index is { } index && ControlArraySize(module, control.Name) > 0
+            ? $"{control.Name}[{index}]"
+            : control.Name;
+
+    private void AddChildren(StringBuilder sb, ModuleAst module,
+        FrmControl parent, string pad)
+    {
+        foreach (var child in parent.Children)
+            AddChildren(sb, module, child, pad);
+
+        if (parent.IsMenu)
+        {
+            foreach (var child in parent.Children)
+            {
+                if (!child.IsMenu)
+                    throw new CompileException(
+                        $"Menu {parent.Name} contains non-menu control {child.Name}");
+                sb.AppendLine(pad + $"{TargetExpr(module, parent)}.DropDownItems" +
+                              $".Add({TargetExpr(module, child)});");
+            }
+            return;
+        }
+        if (!IsContainer(parent))
+        {
+            if (parent.Children.Count > 0)
+                throw new CompileException(
+                    $"Control {parent.Name} ({parent.TypeName}) cannot contain " +
+                    "other controls in VB6");
+            return;
+        }
+
+        var parentExpr = parent.IsForm ? "Controls" : $"{TargetExpr(module, parent)}.Controls";
+        foreach (var child in parent.Children.AsEnumerable().Reverse())
+        {
+            if (child.IsMenu)
+            {
+                if (!parent.IsForm)
+                    throw new CompileException(
+                        $"Menu {child.Name} must be at form level in VB6");
+                continue; // added to the MenuStrip below, in file order
+            }
+            if (child.ShortType == "Timer")
+                continue; // component, not a visual child
+            sb.AppendLine(pad + $"{parentExpr}.Add({TargetExpr(module, child)});");
+        }
+        if (parent.IsForm)
+            foreach (var child in parent.Children.Where(c => c.IsMenu))
+                sb.AppendLine(pad + $"__menuStrip.Items.Add({TargetExpr(module, child)});");
+    }
+
+    // ---- property application -------------------------------------------
+
+    private static string StrLit(string value) =>
+        LiteralCode(new LiteralExpr(value, VbType.String, value));
+
+    private static int TwipsToPx(int twips) => (int)Math.Round(twips / 15.0);
+
+    private static readonly HashSet<string> IgnoredProperties =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "LinkTopic", "LinkMode", "LinkTimeout", "HelpContextID",
+            "WhatsThisHelpID", "PaletteMode", "ClipControls",
+            "NegotiateMenus", "NegotiatePosition", "MDIChild",
+            "Appearance", "DrawMode", "DrawStyle", "AutoRedraw",
+            "DragMode", "OLEDropMode", "RightToLeft", "IMEMode",
+            "DataField", "DataMember", "Container", "WindowList",
+            "MaxButton", "MinButton", // form: handled explicitly
+            "ClientLeft", "ClientTop", "StartUpPosition", // form: explicit
+            "BorderStyle", // handled per type below where it maps
+        };
+
+    private void Unmapped(StringBuilder sb, string pad, FrmControl control,
+        FrmProperty property)
+    {
+        if (IgnoredProperties.Contains(property.Name)) return;
+        sb.AppendLine(pad + $"// VB6 property {control.Name}.{property.Name} = " +
+                      $"{FrmSerializer.FormatValue(property.Value)} (not mapped)");
+    }
+
+    private void ApplyFont(StringBuilder sb, string pad, string target,
+        FrmProperty font)
+    {
+        var name = font.GetSubString("Name") ?? "MS Sans Serif";
+        var size = font.GetSubNumber("Size") ?? 8.25;
+        var styles = new List<string>();
+        if ((font.GetSubNumber("Bold") ?? 0) != 0) styles.Add("Bold");
+        if ((font.GetSubNumber("Italic") ?? 0) != 0) styles.Add("Italic");
+        if ((font.GetSubNumber("Underline") ?? 0) != 0) styles.Add("Underline");
+        if ((font.GetSubNumber("Strikethrough") ?? 0) != 0) styles.Add("Strikeout");
+        var style = styles.Count == 0
+            ? "System.Drawing.FontStyle.Regular"
+            : string.Join(" | ", styles.Select(s => "System.Drawing.FontStyle." + s));
+        sb.AppendLine(pad + $"{target}.Font = new System.Drawing.Font(" +
+                      $"{StrLit(name)}, {size.ToString("R", CultureInfo.InvariantCulture)}F, {style});");
+    }
+
+    private void ApplyFormProperties(StringBuilder sb, FrmControl form, string pad)
+    {
+        sb.AppendLine(pad + $"Name = {StrLit(form.Name)};");
+        var clientWidth = form.GetInt("ClientWidth");
+        var clientHeight = form.GetInt("ClientHeight");
+        foreach (var property in form.Properties)
+        {
+            var name = property.Name;
+            if (property.IsBlock)
+            {
+                if (name.Equals("Font", StringComparison.OrdinalIgnoreCase))
+                    ApplyFont(sb, pad, "this", property);
+                else
+                    Unmapped(sb, pad, form, property);
+                continue;
+            }
+            switch (name.ToLowerInvariant())
+            {
+                case "caption":
+                    sb.AppendLine(pad + $"Caption = {StrLit(form.GetString(name) ?? "")};");
+                    break;
+                case "clientwidth":
+                case "clientheight":
+                    break; // emitted once below
+                case "left": case "top":
+                    sb.AppendLine(pad + $"{Canonical(name)} = {form.GetInt(name)}; // twips");
+                    break;
+                case "width": case "height":
+                    if (clientWidth is null && clientHeight is null)
+                        sb.AppendLine(pad + $"{Canonical(name)} = {form.GetInt(name)}; // twips");
+                    break;
+                case "backcolor": case "forecolor":
+                    sb.AppendLine(pad + $"{Canonical(name)} = {form.GetInt(name)}; // OLE color");
+                    break;
+                case "borderstyle":
+                    sb.AppendLine(pad + "FormBorderStyle = " + (form.GetInt(name) switch
+                    {
+                        0 => "System.Windows.Forms.FormBorderStyle.None",
+                        1 => "System.Windows.Forms.FormBorderStyle.FixedSingle",
+                        3 => "System.Windows.Forms.FormBorderStyle.FixedDialog",
+                        4 => "System.Windows.Forms.FormBorderStyle.FixedToolWindow",
+                        5 => "System.Windows.Forms.FormBorderStyle.SizableToolWindow",
+                        _ => "System.Windows.Forms.FormBorderStyle.Sizable",
+                    }) + ";");
+                    break;
+                case "controlbox":
+                    sb.AppendLine(pad + $"ControlBox = {BoolLit(form.GetBool(name))};");
+                    break;
+                case "minbutton":
+                    sb.AppendLine(pad + $"MinimizeBox = {BoolLit(form.GetBool(name))};");
+                    break;
+                case "maxbutton":
+                    sb.AppendLine(pad + $"MaximizeBox = {BoolLit(form.GetBool(name))};");
+                    break;
+                case "showintaskbar":
+                    sb.AppendLine(pad + $"ShowInTaskbar = {BoolLit(form.GetBool(name))};");
+                    break;
+                case "keypreview":
+                    sb.AppendLine(pad + $"KeyPreview = {BoolLit(form.GetBool(name))};");
+                    break;
+                case "enabled":
+                    sb.AppendLine(pad + $"Enabled = {BoolLit(form.GetBool(name))};");
+                    break;
+                case "windowstate":
+                    sb.AppendLine(pad + $"WindowState = {form.GetInt(name)}; // 0 normal, 1 minimized, 2 maximized");
+                    break;
+                case "mousepointer":
+                    sb.AppendLine(pad + $"MousePointer = {form.GetInt(name)};");
+                    break;
+                case "drawwidth":
+                    sb.AppendLine(pad + $"DrawWidth = {form.GetInt(name)};");
+                    break;
+                case "tag":
+                    sb.AppendLine(pad + $"Tag = {StrLit(form.GetString(name) ?? "")};");
+                    break;
+                case "scalemode":
+                    if (form.GetInt(name) is { } mode && mode != 1)
+                        sb.AppendLine(pad + $"// VB6 ScaleMode = {mode} (not twips): " +
+                                      "coordinates still generated as twips (documented limit)");
+                    break;
+                case "icon": case "picture": case "mouseicon":
+                    sb.AppendLine(pad + $"// VB6 {name} from .frx binary " +
+                                  $"({FrmSerializer.FormatValue(property.Value)}) not loaded (documented limit)");
+                    break;
+                default:
+                    Unmapped(sb, pad, form, property);
+                    break;
+            }
+        }
+        if (clientWidth is not null || clientHeight is not null)
+        {
+            var w = clientWidth ?? 6000;
+            var h = clientHeight ?? 4000;
+            sb.AppendLine(pad + $"ClientSize = new System.Drawing.Size(" +
+                          $"{TwipsToPx(w)}, {TwipsToPx(h)}); // {w}x{h} twips / 15");
+        }
+        // StartUpPosition: 0 Manual, 1 CenterOwner, 2 CenterScreen,
+        // 3 WindowsDefault. Absent = Manual when Left/Top given.
+        sb.AppendLine(pad + "StartPosition = " + (form.GetInt("StartUpPosition") switch
+        {
+            1 => "System.Windows.Forms.FormStartPosition.CenterParent",
+            2 => "System.Windows.Forms.FormStartPosition.CenterScreen",
+            3 => "System.Windows.Forms.FormStartPosition.WindowsDefaultLocation",
+            _ => "System.Windows.Forms.FormStartPosition.Manual",
+        }) + ";");
+    }
+
+    private static string Canonical(string name) =>
+        char.ToUpperInvariant(name[0]) + name[1..];
+
+    private static string BoolLit(bool? value) => value == true ? "true" : "false";
+
+    private void ApplyControlProperties(StringBuilder sb, ModuleAst module,
+        FrmControl control, string pad)
+    {
+        var target = TargetExpr(module, control);
+        var shortType = control.ShortType;
+        foreach (var property in control.Properties)
+        {
+            var name = property.Name;
+            if (property.IsBlock)
+            {
+                if (name.Equals("Font", StringComparison.OrdinalIgnoreCase) &&
+                    shortType != "Timer")
+                    ApplyFont(sb, pad, target, property);
+                else
+                    Unmapped(sb, pad, control, property);
+                continue;
+            }
+            switch (name.ToLowerInvariant())
+            {
+                case "left": case "top": case "width": case "height":
+                    if (shortType != "Menu")
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)}; // twips");
+                    break;
+                case "x1": case "y1": case "x2": case "y2":
+                    sb.AppendLine(pad + $"{target}.{name.ToUpperInvariant()} = {control.GetInt(name)}; // twips");
+                    break;
+                case "caption":
+                    if (shortType is "Label" or "CommandButton" or "CheckBox" or
+                        "OptionButton" or "Frame" or "Menu" or "DataGrid")
+                        sb.AppendLine(pad + $"{target}.Caption = {StrLit(control.GetString(name) ?? "")};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "text":
+                    if (shortType is "TextBox" or "ComboBox")
+                        sb.AppendLine(pad + $"{target}.Text = {StrLit(control.GetString(name) ?? "")};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "enabled": case "visible":
+                    sb.AppendLine(pad + $"{target}.{Canonical(name)} = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "tabindex":
+                    if (shortType is not ("Menu" or "Timer"))
+                        sb.AppendLine(pad + $"{target}.TabIndex = {control.GetInt(name)};");
+                    break;
+                case "tabstop":
+                    if (shortType is not ("Menu" or "Timer"))
+                        sb.AppendLine(pad + $"{target}.TabStop = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "backcolor": case "forecolor":
+                    if (shortType is not ("Menu" or "Timer"))
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)}; // OLE color");
+                    break;
+                case "mousepointer":
+                    if (shortType is not ("Menu" or "Timer"))
+                        sb.AppendLine(pad + $"{target}.MousePointer = {control.GetInt(name)};");
+                    break;
+                case "tag":
+                    if (shortType != "Timer")
+                        sb.AppendLine(pad + $"{target}.Tag = {StrLit(control.GetString(name) ?? "")};");
+                    break;
+                case "tooltiptext":
+                    if (shortType is not ("Menu" or "Timer"))
+                        sb.AppendLine(pad + $"__toolTip.SetToolTip({target}, {StrLit(control.GetString(name) ?? "")});");
+                    break;
+                case "index":
+                    break; // array slot, set at creation
+                case "value":
+                    if (shortType == "OptionButton")
+                        sb.AppendLine(pad + $"{target}.Value = {BoolLit(control.GetBool(name))};");
+                    else if (shortType is "CheckBox" or "HScrollBar" or "VScrollBar")
+                        sb.AppendLine(pad + $"{target}.Value = {control.GetInt(name)};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "checked":
+                    if (shortType == "Menu")
+                        sb.AppendLine(pad + $"{target}.Checked = {BoolLit(control.GetBool(name))};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "interval":
+                    if (shortType == "Timer")
+                        sb.AppendLine(pad + $"{target}.Interval = {control.GetInt(name)};");
+                    break;
+                case "min": case "max": case "smallchange": case "largechange":
+                    if (shortType is "HScrollBar" or "VScrollBar")
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "multiline":
+                    if (shortType == "TextBox")
+                        sb.AppendLine(pad + $"{target}.MultiLine = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "maxlength":
+                    if (shortType is "TextBox" or "ComboBox" && control.GetInt(name) is > 0)
+                        sb.AppendLine(pad + $"{target}.MaxLength = {control.GetInt(name)};");
+                    break;
+                case "passwordchar":
+                {
+                    var pw = control.GetString(name) ?? "";
+                    if (shortType == "TextBox" && pw.Length > 0)
+                        sb.AppendLine(pad + $"{target}.PasswordChar = {StrLit(pw)}[0];");
+                    break;
+                }
+                case "locked":
+                    if (shortType == "TextBox")
+                        sb.AppendLine(pad + $"{target}.Locked = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "scrollbars":
+                    if (shortType == "TextBox")
+                        sb.AppendLine(pad + $"{target}.ScrollBars = " + (control.GetInt(name) switch
+                        {
+                            1 => "System.Windows.Forms.ScrollBars.Horizontal",
+                            2 => "System.Windows.Forms.ScrollBars.Vertical",
+                            3 => "System.Windows.Forms.ScrollBars.Both",
+                            _ => "System.Windows.Forms.ScrollBars.None",
+                        }) + ";");
+                    break;
+                case "alignment":
+                    ApplyAlignment(sb, pad, target, control);
+                    break;
+                case "autosize":
+                    if (shortType is "Label" or "PictureBox")
+                        sb.AppendLine(pad + $"{target}.AutoSize = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "wordwrap":
+                    if (shortType == "Label" && control.GetBool(name) == true)
+                        sb.AppendLine(pad + $"// {control.Name}.WordWrap: WinForms Label wraps when AutoSize is false");
+                    break;
+                case "backstyle":
+                    if (shortType is "Label" or "Shape")
+                        sb.AppendLine(pad + $"{target}.BackStyle = {control.GetInt(name)};");
+                    break;
+                case "borderstyle":
+                    ApplyBorderStyle(sb, pad, target, control);
+                    break;
+                case "style":
+                    if (shortType == "ComboBox")
+                        sb.AppendLine(pad + $"{target}.Style = {control.GetInt(name)}; // 0 combo, 1 simple, 2 dropdown list");
+                    else if (shortType == "ListBox" && control.GetInt(name) == 1)
+                        sb.AppendLine(pad + $"// {control.Name}.Style = 1 (checkbox list) not mapped; plain ListBox generated");
+                    else if (control.GetInt(name) is not (null or 0))
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "sorted":
+                    if (shortType is "ListBox" or "ComboBox")
+                        sb.AppendLine(pad + $"{target}.Sorted = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "multiselect":
+                    if (shortType == "ListBox")
+                        sb.AppendLine(pad + $"{target}.SelectionMode = " + (control.GetInt(name) switch
+                        {
+                            1 => "System.Windows.Forms.SelectionMode.MultiSimple",
+                            2 => "System.Windows.Forms.SelectionMode.MultiExtended",
+                            _ => "System.Windows.Forms.SelectionMode.One",
+                        }) + ";");
+                    break;
+                case "integralheight":
+                    if (shortType == "ListBox")
+                        sb.AppendLine(pad + $"{target}.IntegralHeight = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "stretch":
+                    if (shortType == "Image")
+                        sb.AppendLine(pad + $"{target}.Stretch = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "default": case "cancel":
+                    break; // AcceptButton/CancelButton, emitted after parenting
+                case "shortcut":
+                    if (shortType == "Menu")
+                        ApplyMenuShortcut(sb, pad, target, control.GetInt(name) ?? 0);
+                    break;
+                case "shape": case "fillcolor": case "fillstyle":
+                case "bordercolor": case "borderwidth":
+                    if (shortType is "Shape" or "Line")
+                        sb.AppendLine(pad + $"{target}.{Canonical(name)} = {control.GetInt(name)};");
+                    else
+                        Unmapped(sb, pad, control, property);
+                    break;
+                case "allowaddnew":
+                    if (shortType == "DataGrid")
+                        sb.AppendLine(pad + $"{target}.AllowUserToAddRows = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "allowdelete":
+                    if (shortType == "DataGrid")
+                        sb.AppendLine(pad + $"{target}.AllowUserToDeleteRows = {BoolLit(control.GetBool(name))};");
+                    break;
+                case "allowupdate":
+                    if (shortType == "DataGrid")
+                        sb.AppendLine(pad + $"{target}.ReadOnly = {BoolLit(control.GetBool(name) != true)};");
+                    break;
+                case "picture": case "icon": case "mouseicon":
+                case "disabledpicture": case "downpicture": case "list":
+                    sb.AppendLine(pad + $"// VB6 {control.Name}.{name} from .frx binary " +
+                                  $"({FrmSerializer.FormatValue(property.Value)}) not loaded (documented limit)");
+                    break;
+                default:
+                    Unmapped(sb, pad, control, property);
+                    break;
+            }
+        }
+    }
+
+    private void ApplyAlignment(StringBuilder sb, string pad, string target,
+        FrmControl control)
+    {
+        var value = control.GetInt("Alignment") ?? 0;
+        switch (control.ShortType)
+        {
+            case "Label":
+                sb.AppendLine(pad + $"{target}.TextAlign = " + (value switch
+                {
+                    1 => "System.Drawing.ContentAlignment.MiddleRight",
+                    2 => "System.Drawing.ContentAlignment.MiddleCenter",
+                    _ => "System.Drawing.ContentAlignment.MiddleLeft",
+                }) + ";");
+                break;
+            case "TextBox":
+                sb.AppendLine(pad + $"{target}.TextAlign = " + (value switch
+                {
+                    1 => "System.Windows.Forms.HorizontalAlignment.Right",
+                    2 => "System.Windows.Forms.HorizontalAlignment.Center",
+                    _ => "System.Windows.Forms.HorizontalAlignment.Left",
+                }) + ";");
+                break;
+            case "CheckBox":
+            case "OptionButton":
+                if (value == 1)
+                    sb.AppendLine(pad + $"{target}.CheckAlign = System.Drawing.ContentAlignment.MiddleRight;");
+                break;
+        }
+    }
+
+    private void ApplyBorderStyle(StringBuilder sb, string pad, string target,
+        FrmControl control)
+    {
+        var value = control.GetInt("BorderStyle") ?? 0;
+        switch (control.ShortType)
+        {
+            case "Label":
+            case "TextBox":
+            case "PictureBox":
+            case "Image":
+                sb.AppendLine(pad + $"{target}.BorderStyle = " + (value == 1
+                    ? "System.Windows.Forms.BorderStyle.FixedSingle"
+                    : "System.Windows.Forms.BorderStyle.None") + ";");
+                break;
+            case "Shape":
+            case "Line":
+                sb.AppendLine(pad + $"{target}.BorderStyle = {value};");
+                break;
+            case "Frame":
+                if (value == 0)
+                    sb.AppendLine(pad + $"// {control.Name}.BorderStyle = 0 (none): GroupBox always draws a border");
+                break;
+        }
+    }
+
+    private void ApplyMenuShortcut(StringBuilder sb, string pad, string target, int value)
+    {
+        // VB6 Shortcut enum (subset): 1-26 Ctrl+A..Z, 27-38 F1..F12,
+        // 39-50 Ctrl+F1..F12, 51-62 Shift+F1..F12, 63-74 Ctrl+Shift+F1..F12.
+        string? keys = value switch
+        {
+            >= 1 and <= 26 =>
+                $"System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.{(char)('A' + value - 1)}",
+            >= 27 and <= 38 => $"System.Windows.Forms.Keys.F{value - 26}",
+            >= 39 and <= 50 =>
+                $"System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.F{value - 38}",
+            >= 51 and <= 62 =>
+                $"System.Windows.Forms.Keys.Shift | System.Windows.Forms.Keys.F{value - 50}",
+            >= 63 and <= 74 =>
+                $"System.Windows.Forms.Keys.Control | System.Windows.Forms.Keys.Shift | System.Windows.Forms.Keys.F{value - 62}",
+            _ => null,
+        };
+        if (keys is not null)
+            sb.AppendLine(pad + $"{target}.ShortcutKeys = {keys};");
+        else if (value != 0)
+            sb.AppendLine(pad + $"// VB6 menu Shortcut = {value} not mapped");
+    }
+
+    // ---- event wiring ----------------------------------------------------
+
+    private static readonly HashSet<string> KnownVbEvents =
+        new(StringComparer.OrdinalIgnoreCase)
+        {
+            "Click", "DblClick", "Change", "KeyDown", "KeyUp", "KeyPress",
+            "MouseDown", "MouseUp", "MouseMove", "GotFocus", "LostFocus",
+            "DragDrop", "DragOver", "Validate", "Load", "Unload",
+            "QueryUnload", "Initialize", "Terminate", "Resize",
+            "Activate", "Deactivate", "Paint", "Timer", "Scroll",
+            "DropDown", "LinkOpen", "LinkClose", "LinkError",
+            "LinkNotify", "LinkExecute", "OLEStartDrag", "OLEDragOver",
+            "OLEDragDrop", "OLECompleteDrag", "OLEGiveFeedback",
+            "OLESetData", "AfterColEdit", "BeforeColEdit", "RowColChange",
+            "SelChange", "HeadClick", "Error", "AfterDelete",
+            "BeforeDelete", "AfterInsert", "BeforeInsert", "AfterUpdate",
+            "BeforeUpdate", "ChangeComplete", "WillChangeData",
+            "CurrentCellChanged", "KeyPressEvent",
+        };
+
+    /// <summary>VB6 event -> WinForms event name for a control type,
+    /// or null when unmapped.</summary>
+    private static string? WinFormsEvent(string shortType, string vbEvent) =>
+        vbEvent.ToLowerInvariant() switch
+        {
+            "click" => "Click",
+            "dblclick" => "DoubleClick",
+            "keydown" => "KeyDown",
+            "keyup" => "KeyUp",
+            "keypress" => "KeyPress",
+            "mousedown" => "MouseDown",
+            "mouseup" => "MouseUp",
+            "mousemove" => "MouseMove",
+            "gotfocus" => "GotFocus",
+            "lostfocus" => "LostFocus",
+            "resize" => "Resize",
+            "change" => shortType switch
+            {
+                "TextBox" or "ComboBox" or "Label" => "TextChanged",
+                "CheckBox" or "OptionButton" => "CheckedChanged",
+                "HScrollBar" or "VScrollBar" => "ValueChanged",
+                _ => null,
+            },
+            "scroll" => shortType is "HScrollBar" or "VScrollBar" ? "Scroll" : null,
+            "dropdown" => shortType == "ComboBox" ? "DropDown" : null,
+            "timer" => shortType == "Timer" ? "Tick" : null,
+            "paint" => shortType is "PictureBox" or "Form" ? "Paint" : null,
+            "load" => shortType == "Form" ? "Load" : null,
+            "unload" or "queryunload" => shortType == "Form" ? "FormClosing" : null,
+            "terminate" => shortType == "Form" ? "FormClosed" : null,
+            "activate" => shortType == "Form" ? "Activated" : null,
+            "deactivate" => shortType == "Form" ? "Deactivate" : null,
+            _ => null,
+        };
+
+    private void GenEventWiring(StringBuilder sb, ModuleAst module,
+        FrmDocument designer, int indent)
+    {
+        var pad = Pad(indent);
+        // Longest control name first so cmdAdd_Click matches cmdAdd,
+        // not a shorter cmd control; "Form" is the form itself.
+        var names = DistinctControls(designer)
+            .Select(c => (Name: c.Name, ShortType: c.ShortType))
+            .Append((Name: "Form", ShortType: "Form"))
+            .OrderByDescending(n => n.Name.Length)
+            .ToList();
+
+        var handlers = new List<(ProcDecl Proc, string ControlName,
+            string ShortType, string VbEvent)>();
+        foreach (var proc in module.Procs.Where(p => p.Kind == ProcKind.Sub))
+        {
+            foreach (var (controlName, shortType) in names)
+            {
+                if (!proc.Name.StartsWith(controlName + "_",
+                        StringComparison.OrdinalIgnoreCase))
+                    continue;
+                var vbEvent = proc.Name[(controlName.Length + 1)..];
+                if (!KnownVbEvents.Contains(vbEvent)) break;
+                if (vbEvent.Equals("Initialize", StringComparison.OrdinalIgnoreCase) &&
+                    shortType == "Form")
+                    break; // called directly from the constructor
+                handlers.Add((proc, controlName, shortType, vbEvent));
+                break;
+            }
+        }
+
+        // VB6 order: QueryUnload before Unload.
+        handlers = handlers
+            .OrderBy(h => h.VbEvent.Equals("QueryUnload",
+                StringComparison.OrdinalIgnoreCase) ? 0 : 1)
+            .ToList();
+
+        foreach (var (proc, controlName, shortType, vbEvent) in handlers)
+        {
+            var winEvent = WinFormsEvent(shortType, vbEvent)
+                ?? throw new CompileException(
+                    $"Event handler {proc.Name}: VB6 {vbEvent} event on " +
+                    $"{controlName} ({shortType}) is not mapped to WinForms yet");
+            var arraySize = shortType == "Form"
+                ? 0 : ControlArraySize(module, controlName);
+            if (arraySize > 0)
+            {
+                var elements = designer.AllControls()
+                    .Where(c => string.Equals(c.Name, controlName,
+                                StringComparison.OrdinalIgnoreCase) && c.Index is not null)
+                    .OrderBy(c => c.Index);
+                foreach (var element in elements)
+                    WireOne(sb, pad, module, proc, $"{controlName}[{element.Index}]",
+                        winEvent, vbEvent, element.Index);
+            }
+            else
+            {
+                var target = shortType == "Form" ? "this" : controlName;
+                WireOne(sb, pad, module, proc, target, winEvent, vbEvent, null);
+            }
+        }
+    }
+
+    private void WireOne(StringBuilder sb, string pad, ModuleAst module,
+        ProcDecl proc, string target, string winEvent, string vbEvent,
+        int? arrayIndex)
+    {
+        var parms = proc.Params.ToList();
+        var args = new List<string>();
+        if (arrayIndex is { } index)
+        {
+            // Control-array handler: first parameter is Index.
+            if (parms.Count == 0 || parms[0].Type.Kind != VbTypeKind.Integer &&
+                parms[0].Type.Kind != VbTypeKind.Long)
+                throw new CompileException(
+                    $"Control-array handler {proc.Name} must take Index As Integer first");
+            args.Add(index.ToString(CultureInfo.InvariantCulture));
+            parms = parms.Skip(1).ToList();
+        }
+
+        string Call() => $"{proc.Name}({string.Join(", ", args)})";
+        // VB6 Integer is C# short: adapt event argument types.
+        string IntArg(ParamDecl param, string code) =>
+            param.Type.Kind == VbTypeKind.Integer ? $"(short)({code})" : code;
+        switch (vbEvent.ToLowerInvariant())
+        {
+            case "keypress":
+            {
+                if (parms.Count == 0) break;
+                if (ParamNeedsRef(proc, module, parms[0]))
+                {
+                    sb.AppendLine(pad + $"{target}.{winEvent} += (s, e) => {{");
+                    sb.AppendLine(pad + $"    {CsType(parms[0].Type)} __keyAscii = {IntArg(parms[0], "e.KeyChar")};");
+                    args.Add("ref __keyAscii");
+                    sb.AppendLine(pad + $"    {Call()};");
+                    sb.AppendLine(pad + "    e.KeyChar = (char)__keyAscii;");
+                    sb.AppendLine(pad + "    if (__keyAscii == 0) e.Handled = true;");
+                    sb.AppendLine(pad + "};");
+                    return;
+                }
+                args.Add(IntArg(parms[0], "e.KeyChar"));
+                break;
+            }
+            case "keydown":
+            case "keyup":
+            {
+                // VB6 KeyCode/Shift; Shift bits: 1 Shift, 2 Ctrl, 4 Alt.
+                const string shift = "((e.Shift ? 1 : 0) | (e.Control ? 2 : 0) | (e.Alt ? 4 : 0))";
+                if (parms.Count > 0) args.Add(IntArg(parms[0], "(int)e.KeyCode"));
+                if (parms.Count > 1) args.Add(IntArg(parms[1], shift));
+                break;
+            }
+            case "mousedown":
+            case "mouseup":
+            case "mousemove":
+            {
+                // VB6 Button: 1 left, 2 right, 4 middle; X/Y in twips.
+                const string button =
+                    "(e.Button == System.Windows.Forms.MouseButtons.Left ? 1 : " +
+                    "e.Button == System.Windows.Forms.MouseButtons.Right ? 2 : " +
+                    "e.Button == System.Windows.Forms.MouseButtons.Middle ? 4 : 0)";
+                const string shift =
+                    "((System.Windows.Forms.Control.ModifierKeys & System.Windows.Forms.Keys.Shift) != 0 ? 1 : 0) | " +
+                    "((System.Windows.Forms.Control.ModifierKeys & System.Windows.Forms.Keys.Control) != 0 ? 2 : 0) | " +
+                    "((System.Windows.Forms.Control.ModifierKeys & System.Windows.Forms.Keys.Alt) != 0 ? 4 : 0)";
+                if (parms.Count > 0) args.Add(IntArg(parms[0], button));
+                if (parms.Count > 1) args.Add(IntArg(parms[1], $"({shift})"));
+                if (parms.Count > 2) args.Add(IntArg(parms[2], "(e.X * 15)"));
+                if (parms.Count > 3) args.Add(IntArg(parms[3], "(e.Y * 15)"));
+                break;
+            }
+            case "unload":
+            case "queryunload":
+            {
+                if (parms.Count == 0) break;
+                sb.AppendLine(pad + $"{target}.{winEvent} += (s, e) => {{");
+                sb.AppendLine(pad + $"    {CsType(parms[0].Type)} __cancel = 0;");
+                args.Add(ParamNeedsRef(proc, module, parms[0])
+                    ? "ref __cancel" : "__cancel");
+                if (vbEvent.Equals("QueryUnload", StringComparison.OrdinalIgnoreCase) &&
+                    parms.Count > 1)
+                    args.Add("0"); // UnloadMode: 0 = vbFormControlMenu (approx.)
+                sb.AppendLine(pad + $"    {Call()};");
+                sb.AppendLine(pad + "    if (__cancel != 0) e.Cancel = true;");
+                sb.AppendLine(pad + "};");
+                return;
+            }
+            default:
+            {
+                // Parameterless VB6 events (Click, Load, Timer, ...).
+                // Extra declared parameters get VB6-ish defaults.
+                foreach (var param in parms)
+                    args.Add(DefaultValue(param.Type));
+                break;
+            }
+        }
+        sb.AppendLine(pad + $"{target}.{winEvent} += (s, e) => {Call()};");
+    }
+}
