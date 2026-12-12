@@ -31,17 +31,17 @@ dotnet test AvaloniaVisualBasic.Runtime.Tests/AvaloniaVisualBasic.Runtime.Tests.
 # 퍼블리시 (출력 폴더는 먼저 비울 것 — publish는 오래된 파일을 지우지 않음)
 Remove-Item -Recurse -Force bin, bin\standalone -ErrorAction Ignore
 dotnet publish AvaloniaVisualBasic.Desktop -c Release -f net10.0 -o bin/
-dotnet publish AvaloniaVisualBasic.Standalone -c Release -f net10.0 -o bin\standalone\ -p:PublishAot=false
+dotnet publish AvaloniaVisualBasic.Standalone -c Release -f net10.0 -r win-x64 -o bin\standalone\
 ```
 
-- **Standalone은 AOT를 끄고 퍼블리시할 것** (`-p:PublishAot=false`).
-  기본값(`PublishAot=true`)은 v0.1에서 실패한다 — M4의 .NET 다리가 리플렉션을
-  쓰는데, 트리밍 분석 오류(IL2070/IL2075)가 AOT 컴파일을 중단시킨다
-  (아래 "알려진 제한" 참고). AOT는 v0.1 필수 조건이 아니다.
-- Linux VM에서 측정한 v0.1 퍼블리시 산출물: Desktop `bin/` 139 MB(파일 58개),
-  Standalone(no-AOT) `bin/standalone/` 108 MB(파일 227개). 둘 다 framework-dependent
-  형태이며, 이 VM에서는 `DOTNET_ROOT=$HOME/.dotnet`이 필요했다(비표준 설치 경로).
-  Windows + VS 2026에서는 `win-x64` self-contained 퍼블리시가 최종 형태다.
+- **Standalone은 AOT 기본값으로 퍼블리시할 것** (M7 1단계에서 복원).
+  `-p:PublishAot=false`를 붙이지 않는다. 다리의 리플렉션 경로는
+  `DynamicallyAccessedMembers` 어노테이션 + Standalone의
+  `ILLink.Descriptors.xml` 루트로 트리밍을 통과한다.
+- Linux VM에서 측정한 산출물(linux-x64): AOT Standalone exe 36.7 MB,
+  전체 48.7 MB(네이티브 라이브러리 포함). 비교용 no-AOT 단일 파일은
+  exe 91.7 MB, 전체 103.7 MB였다. Windows `win-x64`에서도 같은
+  명령으로 퍼블리시한다(최종 확인은 Windows에서 필요).
 - IDE에서 exe 만들기: File > Make Project — 네이티브 컴파일이 아니라
   `AvaloniaVisualBasic.Standalone.exe` 복사본 + 사용자 프로젝트를 zip으로 묶어
   `.dll`로 바꾼 것이다. 실행 시 같은 폴더에 `av_libglesv2.dll`,
@@ -75,13 +75,13 @@ dotnet publish AvaloniaVisualBasic.Standalone -c Release -f net10.0 -o bin\stand
 
 ### M5 코퍼스 작업에서 새로 확인된 것
 
-- **Standalone AOT 퍼블리시 실패**: `DotNetBridge.cs`의 리플렉션
-  (`Assembly.GetType`, `GetMethods`, `GetConstructors`, `GetProperty`)이
-  트리밍 분석 오류 IL2070/IL2075를 내고, `TreatWarningsAsErrors=true`라
-  AOT 컴파일(ilc)이 중단된다. M1 때는 AOT 퍼블리시가 됐지만 다리가 없던
-  상태였다. v0.1은 `-p:PublishAot=false`로 배포한다. (향후 대응:
-  `DynamicallyAccessedMembers` 어노테이션 추가 또는 해당 경고를
-  `WarningsNotAsErrors`에 넣는 것 — M6 이후 검토)
+- **Standalone AOT 퍼블리시**: M5 시점에는 `DotNetBridge.cs`의
+  리플렉션이 트리밍 분석 오류(IL2070/IL2075 등)를 내서 실패했지만,
+  M7 1단계에서 어노테이션 + 루트 디스크립터로 복원했다. 단, 다리로
+  이름으로 도달하는 `System.*` 타입 중 루트 디스크립터
+  (`ILLink.Descriptors.xml`)에 없고 앱이 참조하지도 않는 타입은
+  트리밍으로 사라질 수 있으며, 그 경우 VB6 `Err 429`가 난다.
+  필요한 타입은 디스크립터에 추가하면 된다.
 - **`Attribute` 문 미구현**: 실제 VB6 `.frm`/`.bas` 파일 첫머리의
   `Attribute VB_Name = ...` 줄은 인터프리터가 `NotImplementedException`을
   던진다. v0.1 샘플은 이 줄을 빼고 작성했다. IDE 자체 시리얼라이저는
@@ -127,13 +127,13 @@ dotnet publish AvaloniaVisualBasic.Standalone -c Release -f net10.0 -o bin\stand
 ## Windows v0.1 릴리스에 아직 남은 것
 
 1. **Windows + VS 2026 검증**: `AvaloniaVisualBasic.Windows.sln` 빌드,
-   테스트 448/448, `win-x64` self-contained 퍼블리시(Desktop + Standalone
-   no-AOT), 두 앱 실행 확인.
+   테스트 510/510, `win-x64` 퍼블리시(Desktop + Standalone AOT),
+   두 앱 실행 확인.
 2. **코퍼스 10개 Windows 실행**: IDE에서 각 `.vbp`를 열어 Run —
    특히 4번(타이머 틱), 7번(실제 HTTP), 10번(폼 전환)은 headless에서
    끝까지 확인하지 못했다. 2번은 `notes.txt`가 프로젝트 폴더에 생긴다.
 3. **릴리스 산출물**: 퍼블리시 폴더 zip + 본 노트 + README 업데이트
    (README는 v0.1 릴리스 시점에 M5 상태로 고칠 것 — 이번 단계에서는
    건드리지 않았다).
-4. **AOT 재검토**(선택): 다리에 `DynamicallyAccessedMembers`를 달아
-   AOT 퍼블리시를 복원할지, v0.1은 no-AOT로 갈지 결정.
+4. ~~**AOT 재검토**~~: M7 1단계에서 AOT 퍼블리시를 복원했다
+   (위 퍼블리시 안내 참고). Windows에서 AOT exe 실행 확인만 남았다.

@@ -55,13 +55,22 @@
 //  - A .NET `long` return value becomes a VB6 Integer when it fits in
 //    Int32, otherwise a Double (this interpreter stores VB6 Long as
 //    32-bit, as in M2).
-//  - Reflection-heavy code may not survive Standalone AOT trimming;
-//    AOT is optional (see M1 notes) and the bridge is verified on the
-//    non-AOT test/build path.
+//  - AOT/trimming (M7 phase 1): the bridge is reflection-by-name, so it
+//    cannot be fully trim-safe. The lookup paths carry
+//    [DynamicallyAccessedMembers] annotations where the type flow allows
+//    it, and narrowly-scoped [UnconditionalSuppressMessage] where it
+//    does not (each with its justification). Standalone ships an
+//    ILLink.Descriptors.xml rooting the curated System.* types the
+//    samples/tests use, so those survive trimming with all members.
+//    A System.* type that is neither referenced by the app nor rooted
+//    may be trimmed away under AOT; resolving it then raises the usual
+//    VB6 Err 429 instead of crashing. JSON uses Utf8JsonWriter /
+//    JsonDocument (no reflection) so it works under AOT.
 
 using System;
 using System.Collections;
 using System.Collections.Generic;
+using System.Diagnostics.CodeAnalysis;
 using System.IO;
 using System.Linq;
 using System.Net.Http;
@@ -367,6 +376,8 @@ public static class DotNetBridge
     internal static Vb6Value InvokeOn(object target, string memberName, List<Vb6Value> args) =>
         InvokeOnDetailed(target, memberName, args.Select(CallArg.FromValue).ToList(), offset: 0).Result;
 
+    [UnconditionalSuppressMessage("Trimming", "IL2072",
+        Justification = "Target objects come from DotNet.New / bridge returns. Types rooted in Standalone's ILLink.Descriptors.xml keep all members; for a trimmed type the lookup simply finds no method and raises VB6 Err 438.")]
     internal static (Vb6Value Result, List<(int Index, Vb6Value Value)> WriteBacks) InvokeOnDetailed(
         object target, string memberName, List<CallArg> args, int offset = 0)
     {
@@ -411,6 +422,8 @@ public static class DotNetBridge
         }
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2075",
+        Justification = "Target objects come from DotNet.New / bridge returns. Types rooted in Standalone's ILLink.Descriptors.xml keep all members; for a trimmed type the lookup finds no property and raises VB6 Err 438.")]
     internal static Vb6Value GetPropertyOn(object target, string name)
     {
         try
@@ -434,6 +447,8 @@ public static class DotNetBridge
         }
     }
 
+    [UnconditionalSuppressMessage("Trimming", "IL2075",
+        Justification = "Target objects come from DotNet.New / bridge returns. Types rooted in Standalone's ILLink.Descriptors.xml keep all members; for a trimmed type the lookup finds no property and raises VB6 Err 438.")]
     internal static void SetPropertyOn(object target, string name, Vb6Value value)
     {
         try
@@ -458,16 +473,95 @@ public static class DotNetBridge
     }
 
     // DotNet.JsonSerialize(value)
+    // VB7 M7 phase 1: written with Utf8JsonWriter instead of the
+    // reflection-based JsonSerializer.Serialize, so it works under
+    // NativeAOT trimming. Supported values: primitives, strings,
+    // DateTime, arrays/collections and string-keyed dictionaries,
+    // nested. An arbitrary .NET object's properties are no longer
+    // serialized by reflection; that raises VB6 Err 440.
     private static Vb6Value JsonSerialize(List<Vb6Value> args)
     {
         if (args.Count != 1)
             throw new VBErrorRaisedException(450,
                 "Wrong number of arguments (DotNet.JsonSerialize needs one value)", "DotNet");
         var obj = ToDotNet(args[0]);
-        return new Vb6Value(JsonSerializer.Serialize(obj));
+        using var stream = new MemoryStream();
+        using (var writer = new Utf8JsonWriter(stream))
+            WriteJsonValue(writer, obj);
+        return new Vb6Value(Encoding.UTF8.GetString(stream.ToArray()));
+    }
+
+    private static void WriteJsonValue(Utf8JsonWriter writer, object? obj)
+    {
+        switch (obj)
+        {
+            case null:
+                writer.WriteNullValue();
+                break;
+            case string s:
+                writer.WriteStringValue(s);
+                break;
+            case bool b:
+                writer.WriteBooleanValue(b);
+                break;
+            case int i:
+                writer.WriteNumberValue(i);
+                break;
+            case long l:
+                writer.WriteNumberValue(l);
+                break;
+            case short s:
+                writer.WriteNumberValue(s);
+                break;
+            case byte b:
+                writer.WriteNumberValue(b);
+                break;
+            case float f:
+                writer.WriteNumberValue(f);
+                break;
+            case double d:
+                writer.WriteNumberValue(d);
+                break;
+            case decimal m:
+                writer.WriteNumberValue(m);
+                break;
+            case DateTime dt:
+                writer.WriteStringValue(dt);
+                break;
+            case char c:
+                writer.WriteStringValue(c.ToString());
+                break;
+            case Enum e:
+                writer.WriteNumberValue(Convert.ToInt32(e));
+                break;
+            case IDictionary dictionary:
+                writer.WriteStartObject();
+                foreach (DictionaryEntry entry in dictionary)
+                {
+                    writer.WritePropertyName(Convert.ToString(entry.Key,
+                        System.Globalization.CultureInfo.InvariantCulture) ?? "");
+                    WriteJsonValue(writer, entry.Value);
+                }
+                writer.WriteEndObject();
+                break;
+            case IEnumerable enumerable:
+                writer.WriteStartArray();
+                foreach (var item in enumerable)
+                    WriteJsonValue(writer, item);
+                writer.WriteEndArray();
+                break;
+            default:
+                throw new VBErrorRaisedException(440,
+                    $"Automation error (DotNet.JsonSerialize does not support {obj.GetType().FullName}; primitives, collections and dictionaries only)", "DotNet");
+        }
     }
 
     // DotNet.JsonDeserialize(json, "System.Collections.Generic.List`1[System.String]")
+    // VB7 M7 phase 1: parsed with JsonDocument (no reflection) so it
+    // works under NativeAOT trimming. Supported target types: String,
+    // Boolean, numeric types, DateTime, arrays and List<T>-style
+    // collections of those (returned as a VB6 array, as before), and
+    // Dictionary<string, T>. Other target types raise VB6 Err 429.
     private static Vb6Value JsonDeserialize(List<Vb6Value> args)
     {
         if (args.Count != 2)
@@ -475,7 +569,8 @@ public static class DotNetBridge
                 "Wrong number of arguments (DotNet.JsonDeserialize needs JSON text and a type name)", "DotNet");
         var json = RequireString(args[0], "DotNet.JsonDeserialize JSON text");
         var type = ResolveType(RequireString(args[1], "DotNet.JsonDeserialize type name"));
-        var obj = JsonSerializer.Deserialize(json, type);
+        using var document = JsonDocument.Parse(json);
+        var obj = ReadJsonValue(document.RootElement, type);
         // A JSON array deserializes to a .NET collection (e.g.
         // List<string>); VB6 code expects a VB6 array for it, so convert
         // enumerables here. (FromDotNet keeps collections as objects.)
@@ -483,6 +578,89 @@ public static class DotNetBridge
             return DotNetEnumerableToVb(enumerable);
         return FromDotNet(obj);
     }
+
+    private static object? ReadJsonValue(JsonElement element, Type type)
+    {
+        if (element.ValueKind == JsonValueKind.Null)
+            return null;
+        var underlying = Nullable.GetUnderlyingType(type);
+        if (underlying != null)
+            return ReadJsonValue(element, underlying);
+        if (type == typeof(object))
+            return ReadJsonUntyped(element);
+        if (type == typeof(string))
+            return element.ValueKind == JsonValueKind.String
+                ? element.GetString()
+                : element.GetRawText();
+        if (type == typeof(bool))
+            return element.GetBoolean();
+        if (type == typeof(int))
+            return element.GetInt32();
+        if (type == typeof(long))
+            return element.GetInt64();
+        if (type == typeof(short))
+            return element.GetInt16();
+        if (type == typeof(byte))
+            return element.GetByte();
+        if (type == typeof(double))
+            return element.GetDouble();
+        if (type == typeof(float))
+            return element.GetSingle();
+        if (type == typeof(decimal))
+            return element.GetDecimal();
+        if (type == typeof(DateTime))
+            return element.GetDateTime();
+        if (type.IsArray && element.ValueKind == JsonValueKind.Array)
+        {
+            var elementType = type.GetElementType()!;
+            var array = Array.CreateInstance(elementType, element.GetArrayLength());
+            var i = 0;
+            foreach (var item in element.EnumerateArray())
+                array.SetValue(ReadJsonValue(item, elementType), i++);
+            return array;
+        }
+        if (type.IsGenericType && element.ValueKind == JsonValueKind.Array)
+        {
+            var definition = type.GetGenericTypeDefinition();
+            if (definition == typeof(List<>) || definition == typeof(IList<>)
+                || definition == typeof(ICollection<>) || definition == typeof(IEnumerable<>)
+                || definition == typeof(IReadOnlyList<>) || definition == typeof(IReadOnlyCollection<>))
+            {
+                // The collection is converted to a VB6 array by the
+                // caller, so a List<object?> of typed items is enough
+                // (and avoids MakeGenericType under AOT).
+                var elementType = type.GetGenericArguments()[0];
+                var list = new List<object?>();
+                foreach (var item in element.EnumerateArray())
+                    list.Add(ReadJsonValue(item, elementType));
+                return list;
+            }
+        }
+        if (type.IsGenericType && element.ValueKind == JsonValueKind.Object
+            && type.GetGenericTypeDefinition() == typeof(Dictionary<,>)
+            && type.GetGenericArguments()[0] == typeof(string))
+        {
+            var valueType = type.GetGenericArguments()[1];
+            var dictionary = new Dictionary<string, object?>();
+            foreach (var property in element.EnumerateObject())
+                dictionary[property.Name] = ReadJsonValue(property.Value, valueType);
+            return dictionary;
+        }
+        throw new VBErrorRaisedException(429,
+            $"Object can't be created (DotNet.JsonDeserialize does not support target type {type.FullName}; primitives, collections and Dictionary<string, T> only)", "DotNet");
+    }
+
+    private static object? ReadJsonUntyped(JsonElement element) => element.ValueKind switch
+    {
+        JsonValueKind.String => element.GetString(),
+        JsonValueKind.Number => element.TryGetInt64(out var l) ? l : element.GetDouble(),
+        JsonValueKind.True => true,
+        JsonValueKind.False => false,
+        JsonValueKind.Array => element.EnumerateArray().Select(ReadJsonUntyped).ToList(),
+        JsonValueKind.Object => element.EnumerateObject()
+            .ToDictionary(p => p.Name, p => ReadJsonUntyped(p.Value)),
+        _ => null,
+    };
 
     // DotNet.HttpGet(url[, timeoutSeconds]) — synchronous wrapper.
     private static Vb6Value HttpGet(List<Vb6Value> args)
@@ -547,6 +725,19 @@ public static class DotNetBridge
 
     // ---- Type resolution + allow-list ----
 
+    // The return value is annotated DynamicallyAccessedMemberTypes.All so
+    // callers may reflect over the type's members. That is a promise the
+    // root descriptor keeps for the curated System.* types; a type that
+    // was trimmed away simply is not found here and raises Err 429.
+    [UnconditionalSuppressMessage("Trimming", "IL2057",
+        Justification = "Type names come from VB6 code (allow-list System.*). Types rooted in Standalone's ILLink.Descriptors.xml survive trimming; an unrooted trimmed type is not found and raises VB6 Err 429.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2026",
+        Justification = "Same as IL2057: scanning loaded assemblies for a System.* type name; a trimmed type is not found and raises VB6 Err 429.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2068",
+        Justification = "The cached Type came from this same method; see IL2057 justification.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2073",
+        Justification = "The Type came from Assembly.GetType for a System.* name; see IL2057 justification.")]
+    [return: DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.All)]
     internal static Type ResolveType(string typeName)
     {
         if (string.IsNullOrWhiteSpace(typeName))
@@ -598,7 +789,8 @@ public static class DotNetBridge
 
     // ---- Overload selection ----
 
-    private static MethodInfo[] StaticMethods(Type type, string name)
+    private static MethodInfo[] StaticMethods(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicMethods)] Type type, string name)
     {
         var key = (type, name.ToLowerInvariant());
         if (!StaticMethodCache.TryGetValue(key, out var methods))
@@ -612,7 +804,8 @@ public static class DotNetBridge
         return methods;
     }
 
-    private static MethodInfo[] InstanceMethods(Type type, string name)
+    private static MethodInfo[] InstanceMethods(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicMethods)] Type type, string name)
     {
         var key = (type, name.ToLowerInvariant());
         if (!InstanceMethodCache.TryGetValue(key, out var methods))
@@ -627,7 +820,8 @@ public static class DotNetBridge
     }
 
     // VB7 M6 phase 3: generic method *definitions* for CallGeneric.
-    private static MethodInfo[] GenericStaticMethods(Type type, string name)
+    private static MethodInfo[] GenericStaticMethods(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicMethods)] Type type, string name)
     {
         var key = (type, name.ToLowerInvariant());
         if (!GenericStaticMethodCache.TryGetValue(key, out var methods))
@@ -645,6 +839,10 @@ public static class DotNetBridge
     // whose arity matches the type-argument count, then scoring the closed
     // methods like any other overload. A definition whose type arguments
     // violate its constraints simply does not match.
+    [UnconditionalSuppressMessage("Trimming", "IL2060",
+        Justification = "Generic definitions come from types resolved by name (allow-list System.*) and rooted in Standalone's ILLink.Descriptors.xml (e.g. System.Linq.Enumerable). If an instantiation was trimmed, MakeGenericMethod/invoke fails and is mapped to a VB6 Err.")]
+    [UnconditionalSuppressMessage("AOT", "IL3050",
+        Justification = "Same as IL2060: rooted generic definitions with reference-type arguments use shared generic code under NativeAOT; a missing instantiation surfaces as a mapped VB6 Err, not a crash.")]
     private static MethodInfo? SelectGenericMethod(MethodInfo[] definitions, Type[] typeArgs, List<CallArg> args)
     {
         var constructed = new List<MethodInfo>();
@@ -716,7 +914,8 @@ public static class DotNetBridge
         return best;
     }
 
-    private static ConstructorInfo? SelectConstructor(Type type, List<CallArg> args)
+    private static ConstructorInfo? SelectConstructor(
+        [DynamicallyAccessedMembers(DynamicallyAccessedMemberTypes.PublicConstructors)] Type type, List<CallArg> args)
     {
         var key = (type, ".ctor");
         if (!ConstructorCache.TryGetValue(key, out var ctors))
@@ -846,6 +1045,10 @@ public static class DotNetBridge
 
     // The default value for a by-ref parameter slot: the default of the
     // element type (0 / false / null), used for `out` parameters.
+    [UnconditionalSuppressMessage("Trimming", "IL2067",
+        Justification = "The parameter type comes from a preserved method signature (rooted System.* types keep all members), so its default value can be created.")]
+    [UnconditionalSuppressMessage("Trimming", "IL2072",
+        Justification = "Same as IL2067: element type of a preserved by-ref parameter.")]
     private static object? DefaultValue(Type parameterType)
     {
         var elementType = parameterType.IsByRef ? parameterType.GetElementType()! : parameterType;
