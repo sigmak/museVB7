@@ -1,0 +1,820 @@
+using System.Globalization;
+using System.Text;
+
+namespace VB7.Compiler;
+
+/// <summary>
+/// Semantic analysis + C# code generation for the phase-1 subset.
+/// Symbol tables are built from the module AST; expression types are
+/// inferred so VB6 conversion rules become explicit runtime calls.
+/// Unsupported constructs raise CompileException.
+/// </summary>
+public sealed class CodeGen
+{
+    private readonly ModuleAst _module;
+    private readonly Dictionary<string, ProcDecl> _procs = new(StringComparer.OrdinalIgnoreCase);
+    private readonly Dictionary<string, Symbol> _moduleSymbols = new(StringComparer.OrdinalIgnoreCase);
+    private int _temp;
+
+    private sealed record Symbol(string Name, VbType Type, int Dims, string Kind);
+
+    private static readonly HashSet<string> BuiltIns = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "Len","Left","Right","Mid","Trim","LTrim","RTrim","UCase","LCase",
+        "InStr","InStrRev","Replace","Split","Join","Space","String","Chr","Asc","StrReverse",
+        "Val","Str","CStr","CInt","CLng","CDbl","CSng","CByte","CBool","CDate","CVar",
+        "IsNumeric","IsDate","IsNull","IsEmpty","IsArray",
+        "Abs","Int","Fix","Sqr","Round","Sgn","Sin","Cos","Tan","Atn","Exp","Log","Rnd","Randomize",
+        "Now","Date","Time","Year","Month","Day","Hour","Minute","Second","Weekday",
+        "DateSerial","TimeSerial","DateAdd","DateDiff","Format",
+        "IIf","Choose","Switch","UBound","LBound","Array","MsgBox","InputBox",
+    };
+
+    private static readonly Dictionary<string, string> VbConstants = new(StringComparer.OrdinalIgnoreCase)
+    {
+        ["vbCrLf"] = "\"\\r\\n\"", ["vbCr"] = "\"\\r\"", ["vbLf"] = "\"\\n\"",
+        ["vbTab"] = "\"\\t\"", ["vbNewLine"] = "\"\\r\\n\"", ["vbNullString"] = "\"\"",
+        ["vbOK"] = "1", ["vbCancel"] = "2", ["vbYes"] = "6", ["vbNo"] = "7",
+        ["vbOKOnly"] = "0", ["vbYesNo"] = "4",
+    };
+
+    public CodeGen(ModuleAst module)
+    {
+        _module = module;
+        foreach (var p in module.Procs) _procs[p.Name] = p;
+        foreach (var f in module.Fields)
+            _moduleSymbols[f.Name] = new Symbol(f.Name, f.Type, DimsOf(f.Bounds, f.Type), "field");
+        foreach (var c in module.Consts)
+            _moduleSymbols[c.Name] = new Symbol(c.Name, c.Type ?? InferConstType(c.Value), 0, "const");
+        foreach (var e in module.Enums)
+            foreach (var (mName, _) in e.Members)
+                _moduleSymbols[mName] = new Symbol(mName, new VbType(VbTypeKind.EnumType, e.Name), 0, "enummember");
+        ValidateTypes();
+    }
+
+    private void ValidateTypes()
+    {
+        void Check(VbType t)
+        {
+            if (t.Kind == VbTypeKind.UserType &&
+                !_module.Types.Any(x => string.Equals(x.Name, t.Name, StringComparison.OrdinalIgnoreCase)))
+                throw new CompileException($"Unknown type '{t.Name}' in phase 1");
+            if (t.Kind == VbTypeKind.EnumType &&
+                !_module.Enums.Any(x => string.Equals(x.Name, t.Name, StringComparison.OrdinalIgnoreCase)))
+                throw new CompileException($"Unknown enum type '{t.Name}'");
+        }
+        foreach (var f in _module.Fields) Check(f.Type);
+        foreach (var p in _module.Procs)
+        {
+            Check(p.ReturnType);
+            foreach (var par in p.Params) Check(par.Type);
+        }
+        foreach (var t in _module.Types)
+            foreach (var f in t.Fields) Check(f.Type);
+    }
+
+    private static VbType InferConstType(Expr e) => e is LiteralExpr lit ? lit.Type : VbType.Variant;
+
+    private static string CsType(VbType t, int dims = 0)
+    {
+        var elem = t.Kind switch
+        {
+            VbTypeKind.Boolean => "bool",
+            VbTypeKind.Byte => "byte",
+            VbTypeKind.Integer => "short",
+            VbTypeKind.Long => "int",
+            VbTypeKind.Single => "float",
+            VbTypeKind.Double => "double",
+            VbTypeKind.Currency => "decimal",
+            VbTypeKind.String => "string",
+            VbTypeKind.Date => "System.DateTime",
+            VbTypeKind.Variant or VbTypeKind.Object => "object",
+            VbTypeKind.UserType or VbTypeKind.EnumType => t.Name!,
+            VbTypeKind.Void => "void",
+            _ => "object",
+        };
+        return dims switch
+        {
+            0 => elem,
+            1 => $"VB7.VBArray<{elem}>",
+            2 => $"VB7.VBArray2<{elem}>",
+            _ => throw new CompileException("Arrays with more than 2 dimensions are not supported in phase 1"),
+        };
+    }
+
+    private static string DefaultValue(VbType t) => t.Kind switch
+    {
+        VbTypeKind.String => "\"\"",
+        VbTypeKind.Boolean => "false",
+        VbTypeKind.Date => "VB7.VB.ZeroDate",
+        VbTypeKind.Variant or VbTypeKind.Object => "\"\"",
+        VbTypeKind.UserType => $"new {t.Name}()",
+        _ => "0",
+    };
+
+    public string Generate()
+    {
+        var sb = new StringBuilder();
+        sb.AppendLine("// Generated by vb7c from VB6 source. Do not edit by hand.");
+        sb.AppendLine("using System;");
+        sb.AppendLine();
+
+        foreach (var e in _module.Enums)
+        {
+            sb.AppendLine($"public enum {e.Name}");
+            sb.AppendLine("{");
+            foreach (var (mName, value) in e.Members)
+                sb.AppendLine(value is null ? $"    {mName}," : $"    {mName} = {GenConstExpr(value)},");
+            sb.AppendLine("}");
+            sb.AppendLine();
+        }
+
+        foreach (var t in _module.Types)
+        {
+            sb.AppendLine($"public struct {t.Name}");
+            sb.AppendLine("{");
+            foreach (var (fName, fType, bounds) in t.Fields)
+                sb.AppendLine($"    public {CsType(fType, DimsOf(bounds, fType))} {fName};");
+            sb.AppendLine($"    public {t.Name}()");
+            sb.AppendLine("    {");
+            foreach (var (fName, fType, bounds) in t.Fields)
+                sb.AppendLine(bounds is { Count: > 0 }
+                    ? $"        {fName} = {NewArray(fType, bounds, EmptyScope())};"
+                    : $"        {fName} = {DefaultValue(fType)};");
+            sb.AppendLine("    }");
+            sb.AppendLine("}");
+            sb.AppendLine();
+        }
+
+        sb.AppendLine($"public static class {_module.Name}");
+        sb.AppendLine("{");
+        foreach (var c in _module.Consts)
+        {
+            var type = c.Type ?? InferConstType(c.Value);
+            var isConst = c.Value is LiteralExpr;
+            sb.AppendLine(isConst
+                ? $"    public const {CsType(type)} {c.Name} = {GenConstExpr(c.Value)};"
+                : $"    public static readonly {CsType(type)} {c.Name} = {ConvertCode(GenExpr(c.Value, EmptyScope()), Infer(c.Value, EmptyScope()), type)};");
+        }
+        foreach (var f in _module.Fields)
+        {
+            var dims = DimsOf(f.Bounds, f.Type);
+            var init = dims > 0
+                ? NewArray(f.Type, f.Bounds ?? new List<(Expr?, Expr)>(), EmptyScope())
+                : DefaultValue(f.Type);
+            sb.AppendLine($"    public static {CsType(f.Type, dims)} {f.Name} = {init};");
+        }
+        sb.AppendLine();
+
+        foreach (var proc in _module.Procs)
+            GenProc(sb, proc);
+
+        sb.AppendLine("}");
+
+        if (_procs.TryGetValue("Main", out var main) && !main.IsFunction)
+        {
+            sb.AppendLine();
+            sb.AppendLine("public static class Program");
+            sb.AppendLine("{");
+            sb.AppendLine($"    public static void Main() => {_module.Name}.Main();");
+            sb.AppendLine("}");
+        }
+        return sb.ToString();
+    }
+
+    // Bounds null = scalar; empty list = Dim a() dynamic 1-D array.
+    private static int DimsOf(List<(Expr? Lower, Expr Upper)>? bounds, VbType type) =>
+        bounds is null ? (type.IsArray ? 1 : 0) : Math.Max(1, bounds.Count);
+
+    private Dictionary<string, Symbol> EmptyScope() => new(StringComparer.OrdinalIgnoreCase);
+
+    private string GenConstExpr(Expr e) => e switch
+    {
+        LiteralExpr lit => LiteralCode(lit),
+        UnaryExpr { Op: "-" } u => "-" + GenConstExpr(u.Operand),
+        BinaryExpr b => $"({GenConstExpr(b.Left)} {CsBinaryOp(b.Op)} {GenConstExpr(b.Right)})",
+        NameExpr n when _moduleSymbols.TryGetValue(n.Name, out var s) && s.Kind == "const" => n.Name,
+        _ => throw new CompileException($"Constant expression not supported: {e}"),
+    };
+
+    private static string CsBinaryOp(string op) => op switch
+    {
+        "=" => "==", "<>" => "!=", "&" => "+", "And" => "&", "Or" => "|", "Xor" => "^",
+        _ => op,
+    };
+
+    private string NewArray(VbType elem, List<(Expr? Lower, Expr Upper)> bounds,
+        Dictionary<string, Symbol> scope)
+    {
+        if (bounds.Count == 0)
+            return $"new {CsType(elem, 1)}(0, -1)";
+        if (bounds.Count == 1)
+        {
+            var (lo, hi) = bounds[0];
+            return $"new {CsType(elem, 1)}({BoundCode(lo, scope)}, {BoundCode(hi, scope)})";
+        }
+        if (bounds.Count == 2)
+        {
+            return $"new {CsType(elem, 2)}({BoundCode(bounds[0].Lower, scope)}, {BoundCode(bounds[0].Upper, scope)}, " +
+                   $"{BoundCode(bounds[1].Lower, scope)}, {BoundCode(bounds[1].Upper, scope)})";
+        }
+        throw new CompileException("Arrays with more than 2 dimensions are not supported in phase 1");
+    }
+
+    private string BoundCode(Expr? e, Dictionary<string, Symbol> scope) =>
+        e is null ? "0" : ConvertCode(GenExpr(e, scope), Infer(e, scope), VbType.Long);
+
+    // ---- procedures ----------------------------------------------------
+    private void GenProc(StringBuilder sb, ProcDecl proc)
+    {
+        var scope = EmptyScope();
+        var paramCodes = new List<string>();
+        foreach (var p in proc.Params)
+        {
+            var dims = p.ParamArray ? 1 : p.IsArray ? 1 : 0;
+            var type = p.ParamArray ? new VbType(VbTypeKind.Variant) : p.Type;
+            scope[p.Name] = new Symbol(p.Name, type, dims, "param");
+            var csType = p.ParamArray ? "params object[]" : CsType(p.Type, dims);
+            var code = p.ByRef && !p.ParamArray ? $"ref {csType} {p.Name}" : $"{csType} {p.Name}";
+            if (p.Optional && !p.ByRef)
+                code += " = " + (p.Default is null ? DefaultValue(p.Type) : GenConstExpr(p.Default));
+            paramCodes.Add(code);
+        }
+
+        var returnType = proc.IsFunction ? CsType(proc.ReturnType) : "void";
+        sb.AppendLine($"    public static {returnType} {proc.Name}({string.Join(", ", paramCodes)})");
+        sb.AppendLine("    {");
+        if (proc.IsFunction)
+        {
+            scope[proc.Name] = new Symbol("__ret", proc.ReturnType, 0, "return");
+            sb.AppendLine($"        {CsType(proc.ReturnType)} __ret = {DefaultValue(proc.ReturnType)};");
+        }
+        GenBlock(sb, proc.Body, scope, proc, indent: 2);
+        if (proc.IsFunction)
+            sb.AppendLine("        return __ret;");
+        sb.AppendLine("    }");
+        sb.AppendLine();
+
+        // ByVal wrapper: VB6 lets a caller force ByVal (or pass an
+        // expression) for a ByRef parameter; the write-back is discarded.
+        // A value overload gives that a home in C#.
+        if (proc.Params.Any(p => p.ByRef && !p.ParamArray))
+        {
+            var valueParams = new List<string>();
+            var callArgs = new List<string>();
+            foreach (var p in proc.Params)
+            {
+                var dims = p.ParamArray ? 1 : p.IsArray ? 1 : 0;
+                var csType = p.ParamArray ? "params object[]" : CsType(p.Type, dims);
+                var code = $"{csType} {p.Name}";
+                if (p.Optional && !p.ByRef)
+                    code += " = " + (p.Default is null ? DefaultValue(p.Type) : GenConstExpr(p.Default));
+                valueParams.Add(code);
+                callArgs.Add(p.ParamArray ? p.Name : p.ByRef ? $"ref {p.Name}" : p.Name);
+            }
+            sb.AppendLine($"    public static {returnType} {proc.Name}({string.Join(", ", valueParams)})");
+            sb.AppendLine("    {");
+            sb.AppendLine(proc.IsFunction
+                ? $"        return {proc.Name}({string.Join(", ", callArgs)});"
+                : $"        {proc.Name}({string.Join(", ", callArgs)});");
+            sb.AppendLine("    }");
+            sb.AppendLine();
+        }
+    }
+
+    private Symbol? Lookup(string name, Dictionary<string, Symbol> scope) =>
+        scope.TryGetValue(name, out var s) ? s
+        : _moduleSymbols.TryGetValue(name, out var m) ? m
+        : null;
+
+    private void GenBlock(StringBuilder sb, List<Stmt> body,
+        Dictionary<string, Symbol> scope, ProcDecl proc, int indent)
+    {
+        foreach (var stmt in body)
+            GenStmt(sb, stmt, scope, proc, indent);
+    }
+
+    private static string Pad(int indent) => new(' ', indent * 4);
+
+    private void GenStmt(StringBuilder sb, Stmt stmt,
+        Dictionary<string, Symbol> scope, ProcDecl proc, int indent)
+    {
+        var pad = Pad(indent);
+        switch (stmt)
+        {
+            case DimStmt dim:
+                foreach (var d in dim.Decls)
+                {
+                    var dims = DimsOf(d.Bounds, d.Type);
+                    scope[d.Name] = new Symbol(d.Name, d.Type, dims, "local");
+                    var init = dims > 0
+                        ? NewArray(d.Type, d.Bounds ?? new List<(Expr?, Expr)>(), scope)
+                        : DefaultValue(d.Type);
+                    sb.AppendLine($"{pad}{CsType(d.Type, dims)} {d.Name} = {init};");
+                }
+                break;
+            case ConstStmt c:
+                foreach (var decl in c.Decls)
+                {
+                    var type = decl.Type ?? InferConstType(decl.Value);
+                    scope[decl.Name] = new Symbol(decl.Name, type, 0, "const");
+                    sb.AppendLine(decl.Value is LiteralExpr
+                        ? $"{pad}const {CsType(type)} {decl.Name} = {GenConstExpr(decl.Value)};"
+                        : $"{pad}{CsType(type)} {decl.Name} = {ConvertCode(GenExpr(decl.Value, scope), Infer(decl.Value, scope), type)};");
+                }
+                break;
+            case AssignStmt assign:
+            {
+                var targetType = Infer(assign.Target, scope);
+                var code = ConvertCode(GenExpr(assign.Value, scope), Infer(assign.Value, scope), targetType);
+                sb.AppendLine($"{pad}{GenTarget(assign.Target, scope)} = {code};");
+                break;
+            }
+            case CallStmt call:
+                sb.AppendLine($"{pad}{GenExpr(call.Call, scope)};");
+                break;
+            case DebugPrintStmt print:
+                sb.AppendLine($"{pad}VB7.VB.DebugPrint({string.Join(", ", print.Args.Select(a => GenExpr(a, scope)))});");
+                break;
+            case IfStmt ifStmt:
+                for (var i = 0; i < ifStmt.Branches.Count; i++)
+                {
+                    var (cond, body) = ifStmt.Branches[i];
+                    sb.AppendLine($"{pad}{(i == 0 ? "if" : "else if")} ({BoolCode(cond, scope)})");
+                    sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, body, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}}");
+                }
+                if (ifStmt.Else is not null)
+                {
+                    sb.AppendLine($"{pad}else");
+                    sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, ifStmt.Else, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}}");
+                }
+                break;
+            case SelectStmt select:
+            {
+                var tmp = $"__sel{++_temp}";
+                var selType = Infer(select.Value, scope);
+                sb.AppendLine($"{pad}var {tmp} = {GenExpr(select.Value, scope)};");
+                var first = true;
+                List<Stmt>? elseBody = null;
+                foreach (var clause in select.Cases)
+                {
+                    if (clause.Conds is null) { elseBody = clause.Body; continue; }
+                    var conds = clause.Conds.Select(c => c switch
+                    {
+                        CaseValue v => CompareCode("=", new NameExpr(tmp), v.Value, scope, selType),
+                        CaseRange r => $"({CompareCode(">=", new NameExpr(tmp), r.From, scope, selType)} && {CompareCode("<=", new NameExpr(tmp), r.To, scope, selType)})",
+                        CaseIs ci => CompareCode(ci.Op, new NameExpr(tmp), ci.Value, scope, selType),
+                        _ => throw new CompileException("Bad Case condition"),
+                    });
+                    sb.AppendLine($"{pad}{(first ? "if" : "else if")} ({string.Join(" || ", conds)})");
+                    sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, clause.Body, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}}");
+                    first = false;
+                }
+                if (elseBody is not null)
+                {
+                    sb.AppendLine(first ? $"{pad}{{ " : $"{pad}else");
+                    if (!first) sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, elseBody, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}}");
+                }
+                break;
+            }
+            case ForStmt forStmt:
+            {
+                if (Lookup(forStmt.Var, scope) is null)
+                {
+                    scope[forStmt.Var] = new Symbol(forStmt.Var, VbType.Long, 0, "local");
+                    sb.AppendLine($"{pad}int {forStmt.Var};");
+                }
+                var varType = Lookup(forStmt.Var, scope)!.Type;
+                var toTmp = $"__to{++_temp}";
+                var stepTmp = $"__step{++_temp}";
+                sb.AppendLine($"{pad}{forStmt.Var} = {ConvertCode(GenExpr(forStmt.From, scope), Infer(forStmt.From, scope), varType)};");
+                sb.AppendLine($"{pad}var {toTmp} = {ConvertCode(GenExpr(forStmt.To, scope), Infer(forStmt.To, scope), VbType.Double)};");
+                sb.AppendLine($"{pad}var {stepTmp} = {(forStmt.Step is null ? "1.0" : ConvertCode(GenExpr(forStmt.Step, scope), Infer(forStmt.Step, scope), VbType.Double))};");
+                sb.AppendLine($"{pad}for (; {stepTmp} >= 0 ? {forStmt.Var} <= {toTmp} : {forStmt.Var} >= {toTmp}; " +
+                              $"{forStmt.Var} = {ConvertCode($"{forStmt.Var} + {stepTmp}", VbType.Double, varType)})");
+                sb.AppendLine($"{pad}{{");
+                GenBlock(sb, forStmt.Body, scope, proc, indent + 1);
+                sb.AppendLine($"{pad}}}");
+                break;
+            }
+            case DoStmt doStmt:
+            {
+                if (doStmt.PreCond is not null)
+                {
+                    var cond = BoolCode(doStmt.PreCond, scope);
+                    if (doStmt.PreUntil) cond = $"!({cond})";
+                    sb.AppendLine($"{pad}while ({cond})");
+                    sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, doStmt.Body, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}}");
+                }
+                else if (doStmt.PostCond is not null)
+                {
+                    var cond = BoolCode(doStmt.PostCond, scope);
+                    if (doStmt.PostUntil) cond = $"!({cond})";
+                    sb.AppendLine($"{pad}do");
+                    sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, doStmt.Body, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}} while ({cond});");
+                }
+                else
+                {
+                    sb.AppendLine($"{pad}while (true)");
+                    sb.AppendLine($"{pad}{{");
+                    GenBlock(sb, doStmt.Body, scope, proc, indent + 1);
+                    sb.AppendLine($"{pad}}}");
+                }
+                break;
+            }
+            case WhileStmt whileStmt:
+                sb.AppendLine($"{pad}while ({BoolCode(whileStmt.Cond, scope)})");
+                sb.AppendLine($"{pad}{{");
+                GenBlock(sb, whileStmt.Body, scope, proc, indent + 1);
+                sb.AppendLine($"{pad}}}");
+                break;
+            case ExitStmt exit:
+                sb.AppendLine(exit.What switch
+                {
+                    "For" or "Do" => $"{pad}break;",
+                    "Sub" => $"{pad}return;",
+                    "Function" => $"{pad}return __ret;",
+                    _ => throw new CompileException($"Unsupported Exit {exit.What}"),
+                });
+                break;
+            case ReDimStmt redim:
+            {
+                var sym = Lookup(redim.Name, scope)
+                    ?? throw new CompileException($"ReDim of undeclared array '{redim.Name}'");
+                var args = new List<string>();
+                foreach (var (lo, hi) in redim.Bounds)
+                {
+                    args.Add(BoundCode(lo, scope));
+                    args.Add(BoundCode(hi, scope));
+                }
+                args.Add(redim.Preserve ? "true" : "false");
+                sb.AppendLine($"{pad}{redim.Name}.ReDim({string.Join(", ", args)});");
+                break;
+            }
+            case EndStmt:
+                sb.AppendLine($"{pad}System.Environment.Exit(0);");
+                break;
+            default:
+                throw new CompileException($"Unsupported statement {stmt.GetType().Name} in phase 1");
+        }
+    }
+
+    private string BoolCode(Expr e, Dictionary<string, Symbol> scope)
+    {
+        var code = GenExpr(e, scope);
+        return Infer(e, scope).Kind == VbTypeKind.Boolean ? code : $"VB7.VB.CBool({code})";
+    }
+
+    private string CompareCode(string op, Expr left, Expr right,
+        Dictionary<string, Symbol> scope, VbType? leftTypeOverride = null)
+    {
+        var lt = leftTypeOverride ?? Infer(left, scope);
+        var rt = Infer(right, scope);
+        var l = left is NameExpr n && n.Name.StartsWith("__sel") ? n.Name : GenExpr(left, scope);
+        var r = GenExpr(right, scope);
+        if (lt.Kind is VbTypeKind.String or VbTypeKind.Date or VbTypeKind.Variant ||
+            rt.Kind is VbTypeKind.String or VbTypeKind.Date or VbTypeKind.Variant)
+        {
+            var cmp = $"VB7.VB.Compare({l}, {r})";
+            return op switch
+            {
+                "=" => $"{cmp} == 0", "<>" => $"{cmp} != 0",
+                "<" => $"{cmp} < 0", ">" => $"{cmp} > 0",
+                "<=" => $"{cmp} <= 0", ">=" => $"{cmp} >= 0",
+                _ => throw new CompileException($"Bad comparison {op}"),
+            };
+        }
+        var csOp = op switch { "=" => "==", "<>" => "!=", _ => op };
+        return $"({l} {csOp} {r})";
+    }
+
+    private string GenTarget(Expr target, Dictionary<string, Symbol> scope) => target switch
+    {
+        NameExpr n => Lookup(n.Name, scope)?.Name
+            ?? throw new CompileException($"Undeclared variable '{n.Name}' (Option Explicit)"),
+        MemberExpr m => $"{GenTarget(m.Target, scope)}.{m.Name}",
+        CallExpr c => GenArrayIndex(c, scope),
+        _ => throw new CompileException($"Unsupported assignment target: {target}"),
+    };
+
+    private string GenArrayIndex(CallExpr c, Dictionary<string, Symbol> scope)
+    {
+        if (c.Target is not NameExpr n)
+            throw new CompileException("Only named arrays can be indexed in phase 1");
+        var sym = Lookup(n.Name, scope)
+            ?? throw new CompileException($"Undeclared array '{n.Name}'");
+        if (sym.Dims == 0)
+            throw new CompileException($"'{n.Name}' is not an array");
+        var idx = c.Args.Select(a => ConvertCode(GenExpr(a.Value!, scope), Infer(a.Value!, scope), VbType.Long));
+        return $"{n.Name}[{string.Join(", ", idx)}]";
+    }
+
+    // ---- type inference --------------------------------------------------
+    private VbType Infer(Expr e, Dictionary<string, Symbol> scope) => e switch
+    {
+        LiteralExpr lit => lit.Type,
+        NameExpr n => Lookup(n.Name, scope)?.Type
+            ?? (BuiltIns.Contains(n.Name) ? BuiltInReturnType(n.Name)
+                : VbConstants.ContainsKey(n.Name) ? VbType.String
+                : throw new CompileException($"Undeclared name '{n.Name}'")),
+        MemberExpr m => InferMember(m, scope),
+        CallExpr c => InferCall(c, scope),
+        UnaryExpr u => u.Op == "Not"
+            ? (Infer(u.Operand, scope).Kind == VbTypeKind.Boolean ? VbType.Boolean : VbType.Long)
+            : Infer(u.Operand, scope),
+        BinaryExpr b => InferBinary(b, scope),
+        _ => VbType.Variant,
+    };
+
+    private VbType InferMember(MemberExpr m, Dictionary<string, Symbol> scope)
+    {
+        if (m.Target is NameExpr n &&
+            _module.Enums.Any(e => string.Equals(e.Name, n.Name, StringComparison.OrdinalIgnoreCase)))
+            return new VbType(VbTypeKind.EnumType, n.Name);
+        var targetType = Infer(m.Target, scope);
+        if (targetType.Kind == VbTypeKind.UserType)
+        {
+            var typeDecl = _module.Types.First(t =>
+                string.Equals(t.Name, targetType.Name, StringComparison.OrdinalIgnoreCase));
+            var field = typeDecl.Fields.FirstOrDefault(f =>
+                string.Equals(f.Name, m.Name, StringComparison.OrdinalIgnoreCase));
+            if (field.Name is null)
+                throw new CompileException($"Type '{targetType.Name}' has no field '{m.Name}'");
+            return field.Type;
+        }
+        throw new CompileException($"Member access '.{m.Name}' is not supported in phase 1");
+    }
+
+    private VbType InferCall(CallExpr c, Dictionary<string, Symbol> scope)
+    {
+        if (c.Target is NameExpr n)
+        {
+            var sym = Lookup(n.Name, scope);
+            if (sym is { Dims: > 0 }) return sym.Type;
+            if (_procs.TryGetValue(n.Name, out var proc)) return proc.ReturnType;
+            if (BuiltIns.Contains(n.Name)) return BuiltInReturnType(n.Name);
+        }
+        return VbType.Variant;
+    }
+
+    private static VbType BuiltInReturnType(string name) => name.ToLowerInvariant() switch
+    {
+        "len" or "instr" or "instrrev" or "asc" or "ubound" or "lbound" or
+        "year" or "month" or "day" or "hour" or "minute" or "second" or "weekday" or "msgbox"
+            => VbType.Long,
+        "cint" => VbType.Integer,
+        "clng" => VbType.Long,
+        "cdbl" or "val" or "abs" or "int" or "fix" or "sqr" or "round" or "sgn" or
+        "sin" or "cos" or "tan" or "atn" or "exp" or "log" or "rnd" => VbType.Double,
+        "csng" => VbType.Single,
+        "cbyte" => VbType.Byte,
+        "cbool" or "isnumeric" or "isdate" or "isnull" or "isempty" or "isarray" => VbType.Boolean,
+        "cdate" or "now" or "date" or "time" or "dateserial" or "timeserial" or "dateadd" => VbType.Date,
+        "datediff" => VbType.Long,
+        "split" => VbType.String with { IsArray = true },
+        "array" => VbType.Variant with { IsArray = true },
+        "iif" or "choose" or "switch" or "cvar" => VbType.Variant,
+        _ => VbType.String,
+    };
+
+    private VbType InferBinary(BinaryExpr b, Dictionary<string, Symbol> scope)
+    {
+        var lt = Infer(b.Left, scope);
+        var rt = Infer(b.Right, scope);
+        return b.Op switch
+        {
+            "&" => VbType.String,
+            "=" or "<>" or "<" or ">" or "<=" or ">=" => VbType.Boolean,
+            "And" or "Or" or "Xor" or "Eqv" or "Imp" =>
+                lt.Kind == VbTypeKind.Boolean && rt.Kind == VbTypeKind.Boolean ? VbType.Boolean : VbType.Long,
+            "/" or "^" or "\\" or "Mod" => VbType.Double,
+            "+" when lt.Kind == VbTypeKind.String && rt.Kind == VbTypeKind.String => VbType.String,
+            "+" when lt.Kind == VbTypeKind.Date || rt.Kind == VbTypeKind.Date => VbType.Date,
+            _ => lt.Kind == VbTypeKind.Double || rt.Kind == VbTypeKind.Double ||
+                 lt.Kind == VbTypeKind.Variant || rt.Kind == VbTypeKind.Variant
+                    ? VbType.Double
+                    : lt.Kind == VbTypeKind.Long || rt.Kind == VbTypeKind.Long ? VbType.Long : VbType.Integer,
+        };
+    }
+
+    // ---- conversion --------------------------------------------------------
+    private static string ConvertCode(string code, VbType from, VbType to)
+    {
+        if (to.Kind == VbTypeKind.Variant || to.Kind == VbTypeKind.Object) return code;
+        if (from.Kind == to.Kind && from.Name == to.Name) return code;
+        return to.Kind switch
+        {
+            VbTypeKind.Integer => $"VB7.VB.CInt({code})",
+            VbTypeKind.Long => $"VB7.VB.CLng({code})",
+            VbTypeKind.Double => $"VB7.VB.CDbl({code})",
+            VbTypeKind.Single => $"VB7.VB.CSng({code})",
+            VbTypeKind.Byte => $"VB7.VB.CByte({code})",
+            VbTypeKind.Boolean => $"VB7.VB.CBool({code})",
+            VbTypeKind.String => $"VB7.VB.CStr({code})",
+            VbTypeKind.Date => $"VB7.VB.CDate({code})",
+            VbTypeKind.EnumType => $"({to.Name})VB7.VB.CLng({code})",
+            VbTypeKind.Currency => $"(decimal)VB7.VB.CDbl({code})",
+            _ => code,
+        };
+    }
+
+    // ---- expressions ---------------------------------------------------------
+    private string GenExpr(Expr e, Dictionary<string, Symbol> scope) => e switch
+    {
+        LiteralExpr lit => LiteralCode(lit),
+        NameExpr n => GenName(n, scope),
+        MemberExpr m => GenMember(m, scope),
+        CallExpr c => GenCall(c, scope),
+        UnaryExpr u => GenUnary(u, scope),
+        BinaryExpr b => GenBinary(b, scope),
+        _ => throw new CompileException($"Unsupported expression {e.GetType().Name}"),
+    };
+
+    private static string LiteralCode(LiteralExpr lit) => lit.Value switch
+    {
+        null => "null",
+        bool b => b ? "true" : "false",
+        string s => "\"" + s.Replace("\\", "\\\\").Replace("\"", "\\\"")
+                              .Replace("\r", "\\r").Replace("\n", "\\n").Replace("\t", "\\t") + "\"",
+        DateTime dt => $"new System.DateTime({dt.Year}, {dt.Month}, {dt.Day}, {dt.Hour}, {dt.Minute}, {dt.Second})",
+        double d => d.ToString("R", CultureInfo.InvariantCulture),
+        long l => l.ToString(CultureInfo.InvariantCulture),
+        int i => i.ToString(CultureInfo.InvariantCulture),
+        _ => Convert.ToString(lit.Value, CultureInfo.InvariantCulture) ?? "null",
+    };
+
+    private string GenName(NameExpr n, Dictionary<string, Symbol> scope)
+    {
+        var sym = Lookup(n.Name, scope);
+        if (sym is not null)
+            return sym.Kind == "enummember" ? $"{sym.Type.Name}.{n.Name}" : n.Name;
+        if (VbConstants.TryGetValue(n.Name, out var constant)) return constant;
+        if (BuiltIns.Contains(n.Name))
+            return $"VB7.VB.{CanonicalBuiltIn(n.Name)}()"; // Now/Date/Time/Rnd
+        throw new CompileException($"Undeclared name '{n.Name}' (Option Explicit)");
+    }
+
+    private string GenMember(MemberExpr m, Dictionary<string, Symbol> scope)
+    {
+        if (m.Target is NameExpr n &&
+            _module.Enums.Any(e => string.Equals(e.Name, n.Name, StringComparison.OrdinalIgnoreCase)))
+            return $"{n.Name}.{m.Name}";
+        _ = InferMember(m, scope); // validates
+        return $"{GenTarget(m.Target, scope)}.{m.Name}";
+    }
+
+    private static string CanonicalBuiltIn(string name) =>
+        BuiltIns.First(b => string.Equals(b, name, StringComparison.OrdinalIgnoreCase));
+
+    private string GenCall(CallExpr c, Dictionary<string, Symbol> scope)
+    {
+        if (c.Target is MemberExpr)
+            throw new CompileException("Member calls (incl. DotNet.*) come in a later phase");
+        if (c.Target is not NameExpr n)
+            throw new CompileException("Unsupported call target in phase 1");
+
+        var sym = Lookup(n.Name, scope);
+        if (sym is { Dims: > 0 })
+            return GenArrayIndex(c, scope);
+
+        if (_procs.TryGetValue(n.Name, out var proc))
+            return GenUserCall(proc, c, scope);
+
+        if (BuiltIns.Contains(n.Name))
+        {
+            var canon = CanonicalBuiltIn(n.Name);
+            if (canon == "Array")
+                return $"VB7.VB.ArrayOf({string.Join(", ", c.Args.Select(a => GenExpr(a.Value!, scope)))})";
+            var args = c.Args.Select(a => a.Value is null ? "null" : GenExpr(a.Value, scope));
+            return $"VB7.VB.{canon}({string.Join(", ", args)})";
+        }
+
+        throw new CompileException($"Unknown procedure or function '{n.Name}' in phase 1");
+    }
+
+    private string GenUserCall(ProcDecl proc, CallExpr c, Dictionary<string, Symbol> scope)
+    {
+        var codes = new List<string>();
+        var argIndex = 0;
+        foreach (var param in proc.Params)
+        {
+            if (param.ParamArray)
+            {
+                while (argIndex < c.Args.Count)
+                {
+                    var a = c.Args[argIndex++];
+                    codes.Add(a.Value is null ? "null" : GenExpr(a.Value, scope));
+                }
+                break;
+            }
+            if (argIndex >= c.Args.Count || c.Args[argIndex].Value is null)
+            {
+                if (!param.Optional)
+                    throw new CompileException($"Missing argument '{param.Name}' for '{proc.Name}'");
+                argIndex++;
+                continue; // C# default fills in (trailing optionals)
+            }
+            var arg = c.Args[argIndex++];
+            var isLValue = arg.Value is NameExpr or MemberExpr ||
+                           (arg.Value is CallExpr ac && ac.Target is NameExpr an &&
+                            Lookup(an.Name, scope) is { Dims: > 0 });
+            if (param.ByRef && !arg.ForceByVal && isLValue)
+            {
+                var argType = Infer(arg.Value!, scope);
+                if (argType.Kind != param.Type.Kind || argType.Name != param.Type.Name)
+                    throw new CompileException(
+                        $"ByRef argument for '{param.Name}' must be a {param.Type.Kind} variable in phase 1");
+                codes.Add($"ref {GenTarget(arg.Value!, scope)}");
+            }
+            else
+            {
+                var dims = param.IsArray ? 1 : 0;
+                codes.Add(dims > 0
+                    ? GenExpr(arg.Value!, scope)
+                    : ConvertCode(GenExpr(arg.Value!, scope), Infer(arg.Value!, scope), param.Type));
+            }
+        }
+        if (argIndex < c.Args.Count)
+            throw new CompileException($"Too many arguments for '{proc.Name}'");
+        return $"{proc.Name}({string.Join(", ", codes)})";
+    }
+
+    private string GenUnary(UnaryExpr u, Dictionary<string, Symbol> scope)
+    {
+        var code = GenExpr(u.Operand, scope);
+        return u.Op switch
+        {
+            "-" => $"checked(-({code}))",
+            "Not" => Infer(u.Operand, scope).Kind == VbTypeKind.Boolean
+                ? $"!({code})"
+                : $"~(VB7.VB.CLng({code}))",
+            _ => throw new CompileException($"Unsupported unary {u.Op}"),
+        };
+    }
+
+    private string GenBinary(BinaryExpr b, Dictionary<string, Symbol> scope)
+    {
+        var lt = Infer(b.Left, scope);
+        var rt = Infer(b.Right, scope);
+        var l = GenExpr(b.Left, scope);
+        var r = GenExpr(b.Right, scope);
+        switch (b.Op)
+        {
+            case "&":
+                return $"(VB7.VB.CStr({l}) + VB7.VB.CStr({r}))";
+            case "=" or "<>" or "<" or ">" or "<=" or ">=":
+                return CompareCode(b.Op, b.Left, b.Right, scope);
+            case "And" or "Or" or "Xor" or "Eqv" or "Imp":
+                if (lt.Kind == VbTypeKind.Boolean && rt.Kind == VbTypeKind.Boolean)
+                {
+                    return b.Op switch
+                    {
+                        "And" => $"({l} & {r})",
+                        "Or" => $"({l} | {r})",
+                        "Xor" => $"({l} ^ {r})",
+                        "Eqv" => $"!({l} ^ {r})",
+                        _ => $"(!{l} | {r})",
+                    };
+                }
+                return b.Op switch
+                {
+                    "And" => $"(VB7.VB.CLng({l}) & VB7.VB.CLng({r}))",
+                    "Or" => $"(VB7.VB.CLng({l}) | VB7.VB.CLng({r}))",
+                    "Xor" => $"(VB7.VB.CLng({l}) ^ VB7.VB.CLng({r}))",
+                    "Eqv" => $"~(VB7.VB.CLng({l}) ^ VB7.VB.CLng({r}))",
+                    _ => $"(~VB7.VB.CLng({l}) | VB7.VB.CLng({r}))",
+                };
+            case "+":
+                if (lt.Kind == VbTypeKind.String && rt.Kind == VbTypeKind.String)
+                    return $"({l} + {r})";
+                if (lt.Kind is VbTypeKind.Date or VbTypeKind.Variant ||
+                    rt.Kind is VbTypeKind.Date or VbTypeKind.Variant)
+                    return $"VB7.VB.Add({l}, {r})";
+                return $"checked({l} + {r})";
+            case "-": return $"checked({l} - {r})";
+            case "*": return $"checked({l} * {r})";
+            case "/": return $"(VB7.VB.CDbl({l}) / VB7.VB.CDbl({r}))";
+            case "\\": return $"VB7.VB.IDiv({l}, {r})";
+            case "Mod": return $"VB7.VB.Mod({l}, {r})";
+            case "^": return $"System.Math.Pow(VB7.VB.CDbl({l}), VB7.VB.CDbl({r}))";
+            case "Like":
+                throw new CompileException("Like operator comes in roadmap phase 2");
+            case "Is":
+                throw new CompileException("Is operator comes with classes in roadmap phase 2");
+            default:
+                throw new CompileException($"Unsupported operator {b.Op}");
+        }
+    }
+}

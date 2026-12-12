@@ -1,0 +1,10 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/VB7.Compiler.Core/VB7.Compiler.Core.csproj" />
+    <Project Path="src/VB7.Runtime/VB7.Runtime.csproj" />
+    <Project Path="src/vb7c/vb7c.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/VB7.Conformance/VB7.Conformance.csproj" />
+  </Folder>
+</Solution>
