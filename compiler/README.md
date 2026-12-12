@@ -1,4 +1,4 @@
-# VB7 컴파일러 + 폼 디자이너 (로드맵 3단계 완료: .frm → WinForms + 디자이너)
+# VB7 컴파일러 + 폼 디자이너 + 통합 IDE (로드맵 4단계 완료)
 
 VB6 소스를 C#으로 생성하고 Roslyn으로 컴파일해, 프레임워크 종속
 작은 exe/dll을 만드는 커맨드 라인 컴파일러다. 전체 계획은
@@ -20,13 +20,24 @@ src/vb7c/               커맨드 라인 도구 (.bas/.cls/.frm/.vbp)
 src/VB7.Designer.Core/  디자이너 코어 (헤드리스, WinForms 의존 없음:
                         세션/선택/팔레트/스냅/속성 편집/핸들러 스텁/
                         vb7c 컴파일 명령 구성, Linux에서 테스트 가능)
-src/VB7.Designer/       폼 디자이너 WinForms 셸 (컴포넌트 팔레트 +
-                        캔버스 + Object Inspector, Windows 전용)
+src/VB7.Designer.UI/   디자이너 UI 공유 라이브러리 (테마, 캔버스,
+                        컴포넌트 팔레트, Object Inspector — 디자이너
+                        단독 셸과 통합 IDE가 함께 쓴다)
+src/VB7.Designer/       폼 디자이너 단독 WinForms 셸 (Windows 전용)
+src/VB7.IDE.Core/       IDE 코어 (헤드리스, WinForms 의존 없음:
+                        .vbp 프로젝트 모델/세션, 새 프로젝트 템플릿,
+                        VB6 토크나이저, 프로시저 스캐너, 찾기/바꾸기,
+                        빌드 명령 구성·오류 목록 파싱, 최근 프로젝트)
+src/VB7.IDE/            통합 IDE WinForms 셸 (프로젝트 탐색기,
+                        디자인/코드 탭, 구문 강조 코드 편집기,
+                        Build/Make/Run, 오류 목록, Windows 전용)
 tests/VB7.Conformance/  적합성 하네스 (VB6 조각 컴파일·실행·대조)
 tests/VB7.Samples/      샘플 10개 프로젝트 컴파일·동작 하네스 (헤드리스)
 tests/VB7.WinFormsCheck/ .frm 왕복 + 샘플 WinForms 컴파일 검사
 tests/VB7.DesignerCheck/ 디자이너 코어 검사 (샘플 .frm 왕복, 편집 연산,
                         핸들러 스텁, 편집본 WinForms 재컴파일)
+tests/VB7.IdeCheck/     IDE 코어 검사 (.vbp 왕복, 프로젝트 연산,
+                        템플릿 컴파일, 토크나이저/스캐너, 빌드 파싱)
 samples/Hello.bas       샘플
 ```
 
@@ -54,6 +65,11 @@ publish\designer\VB7.Designer.exe ..\fork\examples\01-Calculator\Form1.frm
 # 디자이너의 Compile/Run(F5)은 같은 폴더의 vb7c.dll을 호출한다
 # (퍼블리시/빌드 시 자동으로 복사됨). .frm 옆의 .vbp가 있으면
 # 프로젝트 단위로, 없으면 폼 단독으로 컴파일한다.
+# 통합 IDE (Windows + .NET 10 Desktop Runtime에서 실행):
+dotnet publish src/VB7.IDE -c Release -r win-x64 --self-contained false -o publish/ide
+publish\ide\VB7.IDE.exe ..\fork\examples\01-Calculator\Calculator.vbp
+# 인자 없이 실행하면 새 프로젝트 대화상자가 뜬다. IDE 안에서
+# 새 프로젝트 → 디자인 → 코드 → Make → 실행까지 명령줄 없이 된다.
 ```
 
 생성된 C#이 출력 폴더에 남는다. 읽을 수 있는 코드가 나오는지
@@ -84,9 +100,56 @@ publish\designer\VB7.Designer.exe ..\fork\examples\01-Calculator\Form1.frm
   162,304 bytes + `VB7.Designer.dll` 56,832 + `VB7.Designer.Core.dll`
   54,272. 폴더 전체는 약 11.4MB인데 대부분 Roslyn(9.7MB, 컴파일러
   코어 참조 때문)이다. 배포 다듬기는 5단계.
+- IdeCheck 16/16: 샘플 .vbp 파싱→직렬화 바이트 동일 + 모르는 키
+  보존, 새 프로젝트 템플릿 WinForms 컴파일, 폼/모듈/클래스 추가·
+  삭제·이름 변경(파일+.vbp+Attribute 동시), 시작 폼/프로젝트 속성,
+  Save All 후 재열기, 토크나이저(무손실, 겹따옴표 문자열, &H),
+  프로시저 스캐너(개체/이벤트 분리), 찾기/바꾸기, 빌드 출력 파싱
+  (파서 오류/단일 오류/생성 C# 오류 + 프로젝트 파일 해석), 최근
+  프로젝트, 빌드 명령 구성.
+- IDE 크기 (win-x64 프레임워크 종속 퍼블리시): `VB7.IDE.exe`
+  162,304 + `VB7.IDE.dll` 78,848 + `VB7.IDE.Core.dll` 43,520 +
+  `VB7.Designer.UI.dll` 40,448 bytes. 폴더 전체 약 11.6MB로 대부분
+  Roslyn이다 (5단계 배포 다듬기).
 - Linux에서는 컴파일+크기+헤드리스 코어까지만 검증된다. 실제 창 실행
-  확인(샘플 exe와 디자이너 GUI)은 Windows에서 해야 한다
-  (3단계 합격 기준의 남은 부분).
+  확인(샘플 exe, 디자이너/IDE GUI)은 Windows에서 해야 한다
+  (3·4단계 합격 기준의 남은 부분).
+
+## 4단계 범위 (통합 IDE)
+
+델파이식 작업 흐름(디자이너와 코드가 한 도구에서 맞물림)을 현대
+트렌드의 생김새로 구현한다. VB6 IDE 복제가 아니다.
+
+- **코어/셸 분리**: `VB7.IDE.Core`(순수 net10.0)가 프로젝트 상태
+  전체를 가진다 — `.vbp` 모델(모르는 줄 보존, 샘플 왕복 바이트
+  동일), 프로젝트 세션(폼/모듈/클래스 추가·삭제·이름 변경, 시작 폼,
+  프로젝트 이름/exe 이름, 더티 추적, Save All), 새 프로젝트 템플릿
+  (Standard EXE: Label+CommandButton+MsgBox 핸들러), VB6 토크나이저,
+  프로시저 스캐너, 찾기/바꾸기, vb7c 빌드 명령 구성·실행·오류 목록
+  파싱, 최근 프로젝트. Linux에서 전부 테스트된다 (IdeCheck 16/16).
+  파서 오류는 `{모듈}: line {줄}:{열} {메시지}` 형식이라 오류 목록에서
+  파일/줄로 점프할 수 있다.
+- **디자이너 UI 공유**: 3단계 디자이너의 캔버스/팔레트/Object
+  Inspector/테마를 `VB7.Designer.UI` 라이브러리로 추출해 단독
+  디자이너와 통합 IDE가 같은 코드를 쓴다.
+- **IDE 셸** (`VB7.IDE`): 프로젝트 탐색기(Forms/Modules/Classes,
+  더티 *, 시작 폼 ▶, 컨텍스트 메뉴), 문서 탭(폼은 디자인/코드 탭
+  F7/Shift+F7 전환), 오른쪽 팔레트+Object Inspector(디자인 탭에서만),
+  하단 출력/오류 목록(더블클릭으로 파일/줄 점프), 상태 표시줄.
+- **코드 편집기**: 자체 RichTextBox 편집기 (무거운 편집기 의존성
+  없음 — AvalonEdit은 WPF 전용, ScintillaNET은 네이티브 dll).
+  구문 강조(키워드/문자열/주석/숫자), 줄 번호 거터, Tab 들여쓰기·
+  자동 들여쓰기, 찾기/바꾸기(Ctrl+F/H), 줄 이동(Ctrl+G),
+  개체/프로시저 드롭다운(VB6/델파이식 — 이벤트 선택 시 핸들러 스텁
+  생성 후 점프). 디자이너 더블클릭도 같은 경로로 코드 탭에 점프한다.
+- **Build/Make/Run**: Save All 후 vb7c 한 번이 전부다. Standalone
+  런타임, 수동 퍼블리시 단계가 없다. F5 실행, Ctrl+Shift+B 빌드,
+  Make는 폴더를 골라 exe를 만들고 경로/크기를 보고한다
+  (ExeName이 다르면 그 이름으로 복사). 새 프로젝트 대화상자,
+  최근 프로젝트 메뉴, 프로젝트 속성 대화상자, 더티 확인.
+  PerMonitorV2 DPI.
+- 범위 밖: 디버거, 코드 완성/리팩터링, 찾기 전체 파일, 플러그인,
+  OCX/COM — 로드맵대로 분리한다.
 
 ## 3단계 B 범위 (폼 디자이너)
 
@@ -121,8 +184,9 @@ Object Inspector를 빌려 왔다.
   Bring to Front/Send to Back, Compile(Ctrl+Shift+B)/Run(F5),
   Snap 토글, Zoom. 컴파일 출력은 하단 출력 창에 표시되고, Run은
   만들어진 exe를 실행한다. PerMonitorV2 DPI 인식.
-- 범위 밖: 코드 편집기 본체(간단 코드 뷰어만), 프로젝트 탐색기,
-  디버거 — 4단계 통합 IDE. `.frx` 디자인 타임 그림은 표시하지 않는다.
+- 단독 디자이너에는 코드 편집기 본체(간단 코드 뷰어만)와 프로젝트
+  탐색기가 없다 — 4단계 통합 IDE에 있다. `.frx` 디자인 타임 그림은
+  표시하지 않는다.
 
 ## 3단계 A 범위 (.frm → WinForms)
 
@@ -186,8 +250,11 @@ Object Inspector를 빌려 왔다.
 ## 알려진 제한
 
 - Windows 실행 검증이 남아 있다 (샘플 exe 창 표시, 타이머 틱, 메뉴,
-  디자이너 캔버스 상호작용·DPI·Compile/Run). Linux에서는 컴파일/
-  생성 코드/크기/디자이너 코어까지만 확인했다.
+  디자이너/IDE GUI 상호작용·DPI·Build/Make/Run, 편집기 강조·스크롤).
+  Linux에서는 컴파일/생성 코드/크기/헤드리스 코어까지만 확인했다.
+- IDE 편집기는 v1이다: 코드 접기/완성/미니맵/전체 파일 찾기 없음,
+  현재 줄 표시는 거터만, 자동 들여쓰기는 기본 수준. 오류 목록에서
+  `.frm` 디자이너 구간 오류와 생성 `.cs` 오류는 점프할 문서가 없다.
 - `.frx` 바이너리(디자인 타임 Picture/Icon/List 항목)는 읽지 않는다.
   생성 코드에 주석으로 남고, 런타임 `LoadPicture`는 동작한다.
 - DataGrid는 기본만: 배열 DataSource 복사 바인딩, Row/Col/Text,

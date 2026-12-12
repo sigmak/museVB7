@@ -20,8 +20,8 @@
     <SatelliteResourceLanguages>en</SatelliteResourceLanguages>
   </PropertyGroup>
   <ItemGroup>
-    <ProjectReference Include="..\VB7.Designer.Core\VB7.Designer.Core.csproj" />
-    <ProjectReference Include="..\VB7.WinForms\VB7.WinForms.csproj" />
+    <!-- Designer.Core + VB7.WinForms come transitively via Designer.UI. -->
+    <ProjectReference Include="..\VB7.Designer.UI\VB7.Designer.UI.csproj" />
   </ItemGroup>
   <!-- Copy vb7c next to the designer so Compile/Run finds it without
        configuration (DesignerSession.ResolveVb7c checks the app dir). -->

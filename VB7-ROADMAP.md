@@ -195,5 +195,5 @@ Community, .NET 10.
 | 1단계 컴파일러 코어 | 완료 2026-12-12 | `compiler/`, 적합성 38/38, 샘플 dll 2,560 bytes + 런타임 19,968 bytes |
 | 2단계 컴파일러 완성 | 완료 2026-12-12 | `compiler/`, 적합성 108/108, 샘플 10/10 컴파일·동작 (폼은 헤드리스 스텁), 샘플 dll 3,584–4,608 bytes + 런타임 50,176 bytes |
 | 3단계 폼/디자이너 | 완료 2026-12-12 (Windows 실행 확인만 남음) | A: .frm 모델/파서/직렬화 왕복, 샘플 10/10 WinForms 컴파일 (exe 160,768 + dll 4,608–6,656 + 런타임 53,760 + WinForms 래퍼 42,496 bytes), WinFormsCheck 26/26. B: 현대 폼 디자이너 (`VB7.Designer.Core` 헤드리스 코어 + `VB7.Designer` WinForms 셸, 델파이식 팔레트/Object Inspector, 스냅·가이드·다중 선택·검색 속성·핸들러 스텁·Compile/Run), DesignerCheck 20/20 (샘플 .frm 11개 세션 왕복 바이트 동일, 편집본 재컴파일), 디자이너 exe 162,304 + dll 56,832 + 코어 54,272 bytes (퍼블리시 폴더 11.4MB, 대부분 Roslyn). 적합성 108/108·샘플 10/10 유지. 남은 것: Windows에서 샘플 exe와 디자이너 GUI 실행 확인 |
-| 4단계 통합 IDE | 대기 | |
+| 4단계 통합 IDE | 완료 2026-12-12 (Windows 실행 확인만 남음) | `VB7.IDE.Core`(헤드리스: .vbp 모델 왕복, 프로젝트 세션, 토크나이저/프로시저 스캐너, 빌드·오류 파싱, 최근 프로젝트, 새 프로젝트 템플릿) + `VB7.Designer.UI`(디자이너 UI 공유 라이브러리 추출) + `VB7.IDE`(WinForms 셸: 프로젝트 탐색기, 디자인/코드 탭, 구문 강조 편집기, 팔레트/Object Inspector, Build/Make/Run, 오류 목록, 새 프로젝트/최근 프로젝트). IdeCheck 16/16 신규, 적합성 108/108·샘플 10/10·WinFormsCheck 26/26·DesignerCheck 20/20 유지, 전체 빌드 0 경고/0 오류. IDE exe 162,304 + IDE.dll 78,848 bytes, 퍼블리시 폴더 11.6MB(대부분 Roslyn). 남은 것: Windows에서 IDE GUI 실행 확인 (새 프로젝트→디자인→코드→Make→실행, 명령줄 없이) |
 | 5단계 배포 | 대기 | |
